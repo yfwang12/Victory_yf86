@@ -47,7 +47,54 @@ static LAST: AtomicU64 = AtomicU64::new(0);
 
 fn wanted() -> bool {
     let (last, now) = (LAST.load(Ordering::Relaxed), now_ms());
-    last != 0 && now + 1 < last + QUIET_MS && (mode() != Mode::ByTurns || now / TURN_MS % 2 == 1)
+    last != 0 && now + 1 < last + QUIET_MS && match mode() {
+        Mode::Off => false,
+        Mode::On => true,
+        Mode::ByTurns => now / TURN_MS % 2 == 1,
+        Mode::Live => live_wanted(now),
+    }
+}
+
+/// An explicit 0/1 (or off/on) switch. A missing, incomplete or invalid file
+/// cannot unexpectedly change the current policy.
+fn parse_live_switch(s: &str) -> Option<bool> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" => Some(false),
+        "1" | "on" => Some(true),
+        _ => None,
+    }
+}
+
+struct LiveSwitch {
+    path: Option<std::path::PathBuf>,
+    next: u64,
+    enabled: bool,
+    reported: bool,
+}
+
+/// Only the keep-awake worker reads this file (twice a second at most),
+/// allowing same-save/same-scene A/B tests without reloading the game.
+fn live_wanted(now: u64) -> bool {
+    thread_local! {
+        static SWITCH: std::cell::RefCell<LiveSwitch> = std::cell::RefCell::new(LiveSwitch {
+            path: std::env::var_os("VICTORY_PROFILE_DIR").map(|p| std::path::PathBuf::from(p).join("card-awake.txt")),
+            next: 0, enabled: true, reported: false,
+        });
+    }
+    SWITCH.with_borrow_mut(|s| {
+        if now >= s.next {
+            s.next = now.saturating_add(500);
+            let previous = s.enabled;
+            if let Some(value) = s.path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|v| parse_live_switch(&v)) {
+                s.enabled = value;
+            }
+            if !s.reported || s.enabled != previous {
+                tracing::info!(on = s.enabled, "card awake live switch");
+                s.reported = true;
+            }
+        }
+        s.enabled
+    })
 }
 
 /// With `VICTORY_CARD_AWAKE=turns`: this long on, this long off.
@@ -59,6 +106,8 @@ enum Mode {
     On,
     /// On and off by turns, to compare the two in one run (the log says when).
     ByTurns,
+    /// Read a local profile switch; changes do not touch rendering state.
+    Live,
 }
 
 fn mode() -> Mode {
@@ -66,6 +115,7 @@ fn mode() -> Mode {
     *MODE.get_or_init(|| match std::env::var("VICTORY_CARD_AWAKE").as_deref() {
         Ok("1") => Mode::On,
         Ok("turns") => Mode::ByTurns,
+        Ok("live") => Mode::Live,
         _ => Mode::Off,
     })
 }
@@ -207,6 +257,15 @@ fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> w
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_switch_accepts_only_explicit_states() {
+        assert_eq!(parse_live_switch("1\r\n"), Some(true));
+        assert_eq!(parse_live_switch("OFF\n"), Some(false));
+        assert_eq!(parse_live_switch(""), None);
+        assert_eq!(parse_live_switch("turns"), None);
+        assert_eq!(parse_live_switch("10"), None);
+    }
 
     /// Card memory the CPU maps holds what the CPU wrote, with the card kept
     /// awake meanwhile; the thread ends when it is let go.

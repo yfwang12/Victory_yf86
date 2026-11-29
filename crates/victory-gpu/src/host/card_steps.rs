@@ -263,14 +263,20 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
     let mut taken = vec![false; does.len()];
     let (mut read, mut written) = (Vec::new(), Vec::new());
     let mut more = Vec::new();
+    let mut actionable = Vec::new();
+    let mut taken_count = 0;
     for (i, d) in does.iter().enumerate() {
         match *d {
             Does::Run => return Err("a step of ours runs"),
             Does::Read { asked: true, .. } => return Err("a texture reads it"),
-            Does::Copy { asked: true, .. } | Does::Fill { asked: true, .. } => more.push(i),
+            Does::Copy { asked, .. } | Does::Fill { asked, .. } => {
+                actionable.push(i);
+                if asked { more.push(i); }
+            },
             _ => {}
         }
     }
+    if more.is_empty() { return Ok(Vec::new()); }
     while !more.is_empty() {
         // (Joined once for the round: one by one the 2,800 fills of a frame
         // sorted the ranges each time, 16 ms of the submitting thread.)
@@ -278,6 +284,7 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         for i in std::mem::take(&mut more) {
             takes(&does[i])?;
             taken[i] = true;
+            taken_count += 1;
             if let Some((r, w)) = reads_writes(&does[i]) {
                 if w.0 < w.1 && meet(r, w) {
                     return Err("a copy onto itself");
@@ -290,10 +297,11 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         if writes.iter().any(|w| w.0 < w.1) {
             join_ranges(&mut written, writes);
         }
-        if taken.iter().filter(|t| **t).count() > MOST {
+        if taken_count > MOST {
             return Err("too many steps depend on it");
         }
-        for (i, d) in does.iter().enumerate() {
+        for &i in &actionable {
+            let d = &does[i];
             // A fill that cannot be taken is looked at below.
             if taken[i] || matches!(d, Does::Fill { to: false, .. }) {
                 continue;
@@ -323,7 +331,7 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
             }
         }
     }
-    let order: Vec<usize> = (0..does.len()).filter(|&i| taken[i]).collect();
+    let order: Vec<usize> = actionable.into_iter().filter(|&i| taken[i]).collect();
     // What stays on the CPU and reads what an earlier taken copy writes
     // would read it too early.
     let mut behind: Vec<(usize, usize)> = Vec::new();
@@ -332,7 +340,7 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
             if let Some((_, w)) = reads_writes(d)
                 && w.0 < w.1
             {
-                join_ranges(&mut behind, [w]);
+                join_one(&mut behind, w);
             }
             continue;
         }
@@ -358,17 +366,16 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         let mut level = 0;
         // Behind what writes what this reads or writes, and, if this
         // writes, behind what reads it.
-        let ahead: Box<dyn Iterator<Item = usize>> =
-            if writes { Box::new(0..out.len()) } else { Box::new(copies.iter().copied()) };
-        for k in ahead {
+        let mut check = |k: usize| {
             let (j, at): (usize, u32) = out[k];
-            let Some((jr, jw)) = reads_writes(&does[j]) else {
-                continue;
-            };
-            if at >= level && (meet(jw, r) || meet(jw, w) || meet(jr, w)) {
-                level = at + 1;
+            if let Some((jr, jw)) = reads_writes(&does[j]) {
+                if at >= level && (meet(jw, r) || meet(jw, w) || meet(jr, w)) {
+                    level = at + 1;
+                }
             }
-        }
+        };
+        if writes { (0..out.len()).for_each(&mut check); }
+        else { copies.iter().copied().for_each(&mut check); }
         if writes {
             copies.push(out.len());
         }
@@ -506,14 +513,31 @@ fn mapped(from: usize, to: usize, known: &mut HashMap<usize, ()>) -> bool {
 /// A table by addresses and numbers of ours.
 type HashMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<AddressHash>>;
 
-/// Where the bytes of the fill that is `step` (its list by address, its place
-/// in it) go.
-fn fill_to(runs: &[&HostList], step: (usize, usize)) -> Option<FillTo> {
-    let list = runs.iter().find(|l| std::ptr::from_ref::<HostList>(l) as usize == step.0)?;
-    match list.deferred().copies.get(step.1)? {
-        Step::Fill(_, _, _, to) => to.clone(),
-        _ => None,
+/// Snapshot each chosen fill's destination by consecutive list, holding only
+/// one list lock at a time. A list can appear twice in the submission.
+fn fill_targets(runs: &[&HostList], does: &[Does], steps: &[(usize, usize)], chosen: &[(usize, u32)]) -> Vec<Option<FillTo>> {
+    let mut targets = vec![None; chosen.len()];
+    let mut first = 0;
+    while first < chosen.len() {
+        let address = steps[chosen[first].0].0;
+        let mut end = first + 1;
+        while end < chosen.len() && steps[chosen[end].0].0 == address { end += 1; }
+        if chosen[first..end].iter().any(|&(i, _)| matches!(does[i], Does::Fill { .. })) {
+            if let Some(list) = runs.iter().find(|l| std::ptr::from_ref::<HostList>(l) as usize == address) {
+                let deferred = list.deferred();
+                for position in first..end {
+                    let i = chosen[position].0;
+                    if matches!(does[i], Does::Fill { .. }) {
+                        if let Some(Step::Fill(_, _, _, to)) = deferred.copies.get(steps[i].1) {
+                            targets[position] = to.clone();
+                        }
+                    }
+                }
+            }
+        }
+        first = end;
     }
+    targets
 }
 
 /// A step done on the card.
@@ -612,6 +636,14 @@ static POOL: Mutex<Vec<Own>> = Mutex::new(Vec::new());
 /// Since the last frame-rate line: fills and copies done on the card, their
 /// bytes, and submissions that waited instead, refused by a check.
 static DONE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static STEP_PHASE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+struct StepPhase(usize, std::time::Instant);
+impl StepPhase {
+    fn begin(phase: usize) -> Self { Self(phase, std::time::Instant::now()) }
+}
+impl Drop for StepPhase {
+    fn drop(&mut self) { STEP_PHASE[self.0].fetch_add(self.1.elapsed().as_nanos() as u64, Ordering::Relaxed); }
+}
 
 /// What [`Host::card_steps`] took off a submission: the list that does it,
 /// for the submission to run first, and the steps the CPU leaves out (their
@@ -659,6 +691,7 @@ impl Host {
         if stage() == 0 || !relay_exact() {
             return None;
         }
+        let precheck = StepPhase::begin(0);
         let (written, copies) = {
             let line = line();
             if line.written.is_empty() {
@@ -667,7 +700,9 @@ impl Host {
             (line.written.clone(), copies(&line))
         };
         blocked_by(&written, runs, false)?;
-        let taken = if copied_read(&copies, runs) {
+        let copied = copied_read(&copies, runs);
+        drop(precheck);
+        let taken = if copied {
             Err("a copy done on the card is read through another host copy")
         } else {
             self.take_steps(&written, runs)
@@ -685,12 +720,15 @@ impl Host {
     }
 
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
+        let choose_phase = StepPhase::begin(1);
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let (does, steps) = does_of(written, runs);
         let chosen = plan(&does, stage(), placed_order(), &mut None)?;
         if chosen.is_empty() {
             return Ok(None);
         }
+        drop(choose_phase);
+        let hold_phase = StepPhase::begin(2);
         spent.next("steps on the card: what holds their bytes");
         let mut writers = {
             let line = line();
@@ -701,6 +739,7 @@ impl Host {
             }));
             all
         };
+        let mut targets = fill_targets(runs, &does, &steps, &chosen);
         let mut ops: Vec<Op> = Vec::with_capacity(chosen.len());
         // The places read (host copy, address, bytes, level): where in the
         // buffer between their bytes are.
@@ -710,7 +749,7 @@ impl Host {
         let mut held: HashMap<(usize, usize), Arc<Shadow>> = HashMap::default();
         let mut room = HashMap::default();
         let mut end = 0u64;
-        for &(i, level) in &chosen {
+        for (position, &(i, level)) in chosen.iter().enumerate() {
             let Some(((src, _), (dst, _))) = reads_writes(&does[i]) else {
                 continue;
             };
@@ -764,7 +803,7 @@ impl Host {
                     held.clear();
                     To::Copy(to, dst)
                 }
-                _ => match fill_to(runs, steps[i]) {
+                _ => match targets[position].take() {
                     Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
                     Some(FillTo::Buffer(buffer)) => To::Buffer(buffer),
                     None => continue,
@@ -778,6 +817,8 @@ impl Host {
                 to,
             });
         }
+        drop(hold_phase);
+        let _record_phase = StepPhase::begin(3);
         spent.next("steps on the card: the list");
         let Some(own) = self.own_list() else {
             return Err("no host list or buffer for it");
@@ -902,6 +943,8 @@ pub(super) fn log(frames: f64) {
         return;
     }
     let d: Vec<f64> = DONE.iter().map(|d| d.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let [precheck, choose, holders, record] = [0, 1, 2, 3].map(|i| STEP_PHASE[i].swap(0, Ordering::Relaxed) as f64 / frames / 1e6);
+    tracing::info!("card-step phase timing precheck_ms={precheck:.3} choose_ms={choose:.3} holders_ms={holders:.3} record_ms={record:.3}");
     tracing::info!(
         "steps done on the card instead of waiting for flights, per frame (VICTORY_CARD_STEPS={}): {:.2} fills, {:.2} buffer \
          copies, {:.1} KB; {:.2} submissions refused and waited",
