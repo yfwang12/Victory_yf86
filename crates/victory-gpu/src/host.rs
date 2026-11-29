@@ -1051,6 +1051,13 @@ impl Host {
         // SAFETY: a plain query.
         adapter.map_or(0, |a| unsafe { a.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0))
     }
+
+    /// A persistent device identity for offline shader compilation records.
+    pub(crate) fn adapter_ids(&self) -> Option<[u32; 4]> {
+        // SAFETY: read-only query of the adapter that created our device.
+        let desc = unsafe { self.adapter.as_ref()?.GetDesc1() }.ok()?;
+        Some([desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision])
+    }
 }
 
 /// DXGI may return hardware for `EnumWarpAdapter` (notably under Proton).
@@ -8440,10 +8447,10 @@ struct Batch {
     /// copy (by address) is in it.
     spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     spans_at: ByCopy<usize>,
-    /// Room for the submission's one asking's ranges, and for
-    /// [`Batch::refresh_front`]'s walk over the steps.
+    /// Room for the submission's one asking's ranges.
     ranges: Vec<(usize, usize)>,
-    touches: Vec<Touch>,
+    /// Scratch storage for the refresh ranges found while recording a submission.
+    front_spans: FrontSpans,
 }
 
 thread_local! {
@@ -8485,51 +8492,59 @@ fn refresh_front() -> bool {
 }
 
 /// Per copy what is refreshed in front of a submission's steps, as
-/// [`written_spans`]'s but of all copies, up to the copy's first write by
-/// shaders in each part of the submission (`Touch::Part`: another begins).
-/// What a part refreshes of a copy it has given to its shaders stays where it
-/// stands: around what they write. What a later part refreshes is the
-/// title's bytes of before either.
-fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)> {
-    let mut at: ByCopy<usize> = ByCopy::default();
-    // (Copy, from, to), in the order they come, and the part that gave it to
-    // shaders last.
-    let mut spans: Vec<(usize, usize, usize)> = Vec::new();
-    let mut given: Vec<u32> = Vec::new();
-    let (mut part, mut last) = (1, usize::MAX);
-    for step in steps {
-        match step {
-            Touch::Refresh(copy, from, to) => {
-                // (Most come several times on end.)
-                let i = if spans.get(last).is_some_and(|s| s.0 == copy) {
-                    last
-                } else {
-                    *at.entry(copy).or_insert_with(|| {
-                        spans.push((copy, usize::MAX, 0));
-                        given.push(0);
-                        spans.len() - 1
-                    })
-                };
-                last = i;
-                if given[i] != part {
-                    let span = &mut spans[i];
-                    (span.1, span.2) = (span.1.min(from), span.2.max(to));
-                }
-            }
-            Touch::Write(copy) => {
-                let i = *at.entry(copy).or_insert_with(|| {
-                    spans.push((copy, usize::MAX, 0));
-                    given.push(0);
-                    spans.len() - 1
-                });
-                given[i] = part;
-            }
-            Touch::Part => part += 1,
-            Touch::Title | Touch::Nothing => {}
+/// Ranges to refresh before each part's first shader write, in first-use order.
+#[derive(Default)]
+struct FrontSpans {
+    indices: ByCopy<usize>,
+    entries: Vec<FrontEntry>,
+    part: u32,
+    last: Option<usize>,
+}
+
+struct FrontEntry {
+    copy: usize,
+    from: usize,
+    to: usize,
+    written_part: u32,
+}
+
+impl FrontSpans {
+    fn reset(&mut self) {
+        self.indices.clear();
+        self.entries.clear();
+        self.part = 1;
+        self.last = None;
+    }
+
+    fn entry_index(&mut self, copy: usize) -> usize {
+        if let Some(i) = self.last && self.entries[i].copy == copy {
+            return i;
+        }
+        let index = *self.indices.entry(copy).or_insert_with(|| {
+            self.entries.push(FrontEntry { copy, from: usize::MAX, to: 0, written_part: 0 });
+            self.entries.len() - 1
+        });
+        self.last = Some(index);
+        index
+    }
+
+    fn refresh(&mut self, copy: usize, from: usize, to: usize) {
+        let i = self.entry_index(copy);
+        let entry = &mut self.entries[i];
+        if entry.written_part != self.part {
+            entry.from = entry.from.min(from);
+            entry.to = entry.to.max(to);
         }
     }
-    spans.retain(|s| s.1 < s.2);
-    spans
+
+    fn write(&mut self, copy: usize) {
+        let i = self.entry_index(copy);
+        self.entries[i].written_part = self.part;
+    }
+
+    fn ranges(&self) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
+        self.entries.iter().filter(|e| e.from < e.to).map(|e| (e.copy, e.from, e.to))
+    }
 }
 
 /// What a step is to the copies' refreshes, for [`written_spans`].
@@ -8573,33 +8588,43 @@ fn written_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize
 
 #[cfg(test)]
 mod written_spans_tests {
-    use super::{Touch, front_spans, split, written_spans};
+    use super::{FrontSpans, Touch, split, written_spans};
 
     #[test]
     fn everything_is_refreshed_in_front_but_what_a_part_gave_its_shaders() {
         use Touch::{Nothing, Part, Refresh, Title, Write};
-        let found = front_spans(
-            [
-                Refresh(1, 10, 20),
-                Refresh(1, 12, 25),
-                Refresh(2, 0, 5),
-                Nothing,
-                Write(1),
-                // (Around what the part's own shaders write.)
-                Refresh(1, 0, 100),
-                Write(3),
-                Refresh(3, 1, 2),
-                Title,
-                Refresh(4, 7, 9),
-                Part,
-                // The next part's bytes under the first one's writes.
-                Refresh(1, 30, 40),
-                Write(4),
-                Refresh(4, 0, 9),
-            ]
-            .into_iter(),
-        );
+        let mut spans = FrontSpans::default();
+        spans.reset();
+        for step in [
+            Refresh(1, 10, 20),
+            Refresh(1, 12, 25),
+            Refresh(2, 0, 5),
+            Nothing,
+            Write(1),
+            // (Around what the part's own shaders write.)
+            Refresh(1, 0, 100),
+            Write(3),
+            Refresh(3, 1, 2),
+            Title,
+            Refresh(4, 7, 9),
+            Part,
+            // The next part's bytes under the first one's writes.
+            Refresh(1, 30, 40),
+            Write(4),
+            Refresh(4, 0, 9),
+        ] {
+            match step {
+                Refresh(copy, from, to) => spans.refresh(copy, from, to),
+                Write(copy) => spans.write(copy),
+                Part => spans.part += 1,
+                _ => {}
+            }
+        }
+        let found: Vec<_> = spans.ranges().collect();
         assert_eq!(found, [(1, 10, 40), (2, 0, 5), (4, 7, 9)]);
+        spans.reset();
+        spans.refresh(3, 4, 8);
+        assert_eq!(spans.ranges().collect::<Vec<_>>(), [(3, 4, 8)]);
     }
 
     #[test]
@@ -8691,7 +8716,7 @@ impl Batch {
         self.spans.clear();
         self.spans_at.clear();
         self.ranges.clear();
-        self.touches.clear();
+        self.front_spans.reset();
         SPARE_BATCH.set(Some(self));
     }
 
@@ -8818,17 +8843,17 @@ impl Batch {
             self.copy_spans(runs);
         }
         let mut due = Vec::new();
-        self.touches.clear();
+        self.front_spans.reset();
         for (n, list) in runs.iter().enumerate() {
             if parts.contains(&n) {
-                self.touches.push(Touch::Part);
+                self.front_spans.part += 1;
             }
             for step in &list.deferred().copies {
                 match step {
                     Step::Refresh(shadow, at, len) => {
-                        self.touches.push(Touch::Refresh(std::sync::Arc::as_ptr(shadow) as usize, *at, *at + *len));
+                        self.front_spans.refresh(std::sync::Arc::as_ptr(shadow) as usize, *at, *at + *len);
                     }
-                    Step::GpuWrite(shadow, ..) => self.touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
+                    Step::GpuWrite(shadow, ..) => self.front_spans.write(std::sync::Arc::as_ptr(shadow) as usize),
                     Step::Texture(staging) if wide_textures() => {
                         if self.texture_due(staging) {
                             due.push(staging.clone());
@@ -8838,9 +8863,7 @@ impl Batch {
                 }
             }
         }
-        let found = front_spans(self.touches.drain(..));
-        let spans: Vec<_> = found
-            .into_iter()
+        let spans: Vec<_> = self.front_spans.ranges()
             .filter_map(|(key, from, to)| Some((self.spans.get(*self.spans_at.get(&key)?)?.0.clone(), from, to)))
             .collect();
         self.front = true;

@@ -1119,6 +1119,11 @@ pub(crate) fn dispatched() -> u64 {
 /// texture, and [`crate::descriptor::RtvRecord::key`].
 type TargetKey = (usize, (usize, [u32; 7]));
 
+fn verify_scene() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("VICTORY_VERIFY_SCENE").as_deref() == Ok("1"))
+}
+
 /// The host address of a root view: its buffer's host copy, or for a
 /// constant buffer not 256-byte aligned there (the console needs 16) a
 /// copy in upload memory.
@@ -1522,6 +1527,29 @@ impl State {
             return;
         }
         self.host_targets = Some(now);
+        // Sampling a geometry pass excludes UI and swap-chain-only draws. Emit
+        // a size only when the bound color, depth and current viewport agree.
+        if verify_scene() && views.len() >= 3
+            && let (Some((depth, _)), [vp]) = (dsv.as_ref(), self.viewports.as_slice())
+        {
+            static SIZES: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+            let dims = (vp.Width as u64, vp.Height as u32);
+            let bit = match dims { (3840, 2160) => 1, (2560, 1440) => 2, (1920, 1080) => 4, _ => 0 };
+            use std::sync::atomic::Ordering::Relaxed;
+            if bit != 0 && SIZES.load(Relaxed) & bit == 0 {
+                // SAFETY: the bound views own live resource references.
+                let has_size = |r: &ID3D12Resource| {
+                    let d = unsafe { r.GetDesc() };
+                    (d.Width, d.Height) == dims
+                };
+                if has_size(depth) && views.iter().all(|(r, _)| r.is_some_and(has_size))
+                    && SIZES.fetch_or(bit, Relaxed) & bit == 0
+                {
+                    tracing::info!(width=dims.0, height=dims.1, colors=views.len(),
+                        "matching geometry color targets, depth and viewport");
+                }
+            }
+        }
         let rtvs: Vec<_> = views.iter().map(|(texture, desc)| host.rtv(*texture, desc.as_ref())).collect();
         let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
         // SAFETY: an open list; the views were just made.
@@ -4024,6 +4052,16 @@ impl State {
                 crate::ambient::note_miss(MissNote::NotReady);
             }
             return false;
+        }
+        if role == Role::Resolve {
+            static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if verify_scene() {
+                let dim = (of.Width << 32) | u64::from(of.Height);
+                if LAST.swap(dim, std::sync::atomic::Ordering::Relaxed) != dim {
+                    tracing::info!(scene_width=of.Width, scene_height=of.Height,
+                        depth_width=seen.Width, depth_height=seen.Height, "scene lighting resolve and scene depth");
+                }
+            }
         }
         let ran = crate::ambient::after(list, role, &Views {
             image,
