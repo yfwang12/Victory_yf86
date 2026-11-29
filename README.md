@@ -1,268 +1,61 @@
-# VIctory_sm86
+# Victory_yf86
 
-A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer that runs an Xbox Series title
-natively on Windows from files **you** supply. VIctory_sm86 is tuned for **NVIDIA RTX** GPUs: DLSS Super Resolution and
-DLSS Frame Generation in place of the title's own upscaling, the Series X profile at a native 2560x1440, and fewer
-stalls at scene cuts.
+**面向 Ryzen 9 9950X 和 GeForce RTX 5090 的 VIctory 4K 实测分支。** 重点是进入游戏后的帧时间：在同一存档复测资源刷新、纹理队列和管线等待，并用长会话检查移动、剧情对白和画面。基于 [whiteh4cker-tr/VIctory_sm86](https://github.com/whiteh4cker-tr/VIctory_sm86/tree/bb467471340b29952df0e0e424809327c987d5aa)。上游提供 D3D12 兼容层、DLSS、帧生成、F1 菜单与 DualSense 支持。
 
-> **This repository contains no game files, code or assets.** You need your own legally obtained copy of the
-> title. VIctory_sm86 is not affiliated with or endorsed by the title's developer or publisher, nor by NVIDIA.
-> See [docs/asset-policy.md](docs/asset-policy.md).
+## 4K 实测
 
-## Where it stands
+Windows 11 · Ryzen 9 9950X · RTX 5090 · NVIDIA 621.24 · Series X 配置 · 3840 × 2160 输出 · DLSS Quality · 60 FPS 上限 · 帧生成关闭。下表记录应用提交的帧间隔。P99 越低越好，1% low 越高越好。
 
-Tested on one PC: Windows 11, Ryzen 7 7800X3D, 32 GB RAM, **RTX 4070 SUPER 12 GB**, NVMe SSD; the Xbox Series
-build **v1.0.2.1** of the title, Series X profile, 2560x1440 output, DLSS Quality — and frame generation on an
-**RTX 3090** with the Ampere add-on below (2x presented). Frame times are the layer's
-own count, in the opening scenes unless noted.
+| 测试场景 | 版本或配置 | 平均 FPS | 1% low | P99 帧时间 | 长帧 |
+|---|---|---:|---:|---:|---:|
+| 海岸读档后，约 37 秒 | Quality60，两次 | 33.81 / 36.37 | 4.02 / 4.40 | 62.34 / 55.30 ms | 7 / 8 帧 >100 ms |
+| 同一海岸存档，约 36 秒 | 80% 纹理预算、批量刷新、32 ms 管线等待，两次 | **40.08 / 40.32** | **18.88 / 19.60** | **42.09 / 42.66 ms** | **0 / 0 帧 >100 ms** |
+| 进世界后 120 秒 | Stable7 参考轮 | 34.24 | 7.30 | 91.8 ms | 31 帧 >100 ms |
+| 进世界后 120 秒 | Stable8M，五轮范围 | 35.09–44.41 | 9.88–13.09 | 62.5–79.8 ms | 3–13 帧 >100 ms |
+| 38 分钟全屏长测中的 3D 片段 | 纹理队列诊断版，30,993 帧 | 21.93 | 7.29 | 101.2 ms | 314 帧 >100 ms¹ |
 
-| | Frame time |
-|---|---|
-| Opening, gameplay | 34-37 ms (27-30 fps); our CPU work per frame sets it |
-| Opening, cutscenes | median 36-38 ms, 95th percentile 49-58 ms, no second over 100 ms |
-| Open water (first boat ride) | about 47 ms (21 fps); the GPU sets it there |
-| With `-FrameGen` (2x) | every frame the title renders is shown twice; 4x-6x on RTX 50 or with `-FrameGenX`, as the card allows |
-| Memory | about 8 GB of VRAM; 32 GB of RAM is enough, 64 GB is more comfortable |
+¹ 长测按下文的 3D 筛选口径统计；其中 3 帧超过 250 ms，最慢一帧为 711.6 ms。海岸两次复测同时调整了三项参数。Stable8M 五轮进世界前的等待时间相差较大（39.6–170.8 秒），不能从最高帧率单独推算预热收益。
 
-What is known to be wrong:
+[海岸全部 11 次采样](benchmarks/shore.json) · [预热五轮逐项对照](benchmarks/world-entry.md) · [长测与纹理队列原始统计口径](benchmarks/README.md)
 
-- **No ray tracing.** The title traces its indirect light, reflections and lamp shadows in its own compute
-  shaders. They are off (`VICTORY_BVH_BUILDER=1` turns them on: about 3 fps and a broken picture today). An
-  estimate stands in for indirect light and for reflections of opaque surfaces: rooms are lit, but reflections
-  are blurry, and in cutscenes they can still show the sky's bright colour.
-- **Left out:** the heat-haze / in-scattering pass (it smears blocks of pixels, also on water) and the decal
-  heap's defragmentation (5.6 ms of GPU a frame). `VICTORY_LEAVE_OUT` names them.
-- **Hitches:** some single frames of 70-190 ms in cutscenes while the title streams.
-- **Frame rate:** the launcher no longer caps at 30 fps by default (`-Fps 1000`); `-Fps 30` restores the title's
-  own rate. The layer's CPU work still keeps most scenes near 30, so 60 fps remains the goal.
-- **The first run of every new build stutters** while the driver compiles pipelines (see *Warming up* below).
+## 这个分支改了什么
 
-## What this port adds
-
-This tree carries the work after `02fc18a` from
-[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA), ported here. The fork's
-automatic NVIDIA SDK downloader is deliberately left out; install Streamline yourself (below).
-
-- **F1 settings menu, in every build.** DLSS mode and model, frame generation, the frame-rate cap, console profile,
-  picture size, the light estimates and the main speed switches. It writes `victory-settings.txt` (or the file
-  `VICTORY_MENU_FILE` names), applies it at the next start, and can save and restart. While it is open the title
-  gets no keyboard; a pad still works.
-- **Frame generation from 2x to 6x, live.** `VICTORY_FRAMEGEN_X=2..6` chooses the starting amount; `0` makes it
-  ready but off. The layer asks the driver for the card's maximum and uses no more. The F1 menu changes the amount
-  while the title runs; the launcher's `-FrameGenX` and `-FrameGen` select the starting amount.
-- **No frame-rate cap by default.** `-Fps` defaults to 1000 (`VICTORY_FRAME_INTERVAL_US=1000`); `-Fps 30` restores
-  the title's own rate. The caption and the top-left line show rendered and presented rates when frame generation
-  is on.
-- **FPS line and F3 stats panel.** The FPS line is off by default (`VICTORY_FPS_LINE=1` shows it). F3 toggles the
-  stats panel in every build now (`VICTORY_PANEL=1`), not only in the diagnostics build; it also shows the
-  frame-generation multiplier.
-- **`victory play`, or double-click.** `target\release\victory.exe play <path to game_scarlett_master.exe>` uses
-  the same settings as the PowerShell launcher. Put `victory.exe` beside the title's executable and start it with
-  no arguments to play. Settings and logs stay under `%LOCALAPPDATA%\victory`; nothing is downloaded.
-- **Window and input, off by default.** `VICTORY_FULLSCREEN=1` (with `VICTORY_FULLSCREEN_RES=WxH`),
-  `VICTORY_IME_ENGLISH=1` for an English keyboard layout, and `VICTORY_MOUSE_CAPTURE=1` to keep the pointer inside
-  and read relative motion (`VICTORY_MOUSE_WARP=1` recentres it). The F1 menu can turn them on for the next start.
-- **PS5 pads.** DualSense and DualSense Edge are read from HID over USB or Bluetooth. `VICTORY_DUALSENSE=0` turns
-  them off and `=1` keeps them beside a remapper; by default they fill the slots XInput leaves free (a remapper's
-  XInput pad wins).
-- **Open water without dark blocks.** On a 32-lane-wave host the two tiled water-light programs are left out;
-  `VICTORY_WATER_LIGHT=1` runs them as before (green water, dark blocks).
-- **One-click launcher and extreme modes.** `PLAY_FRAMEGEN.cmd` (or `scripts\play-framegen.ps1 -Mode 1..6`)
-  finds the dump, backs up and verifies the saves, tunes the worker pools by CPU count, and starts through
-  `play-VIctory_sm86.ps1`. On RTX 50 frame generation starts at 4x (`TITLE_FRAMEGEN_X=2..6` overrides;
-  `TITLE_NO_TUNE=1` skips the pool tuning); modes 5 and 6 raise the game to High priority. NVIDIA's files are
-  checked for, never downloaded.
-
-## What you need
-
-- Windows 10 or 11 (x64), a CPU with AVX2, 32 GB of RAM or more, an SSD.
-- An NVIDIA GeForce RTX GPU with a recent driver for DLSS (RTX 40 or later for Frame Generation, with
-  hardware-accelerated GPU scheduling on; **RTX 30 and 20 too**, with the small add-on in *Set up*). Any
-  Direct3D 12 GPU with shader model 6.6 and mesh shaders runs the layer without DLSS.
-- **Your own dump** of the title's Xbox Series build v1.0.2.1 (the folder with `game_scarlett_master.exe`).
-  Other builds may start, but the image patches (1440p output, FidelityFX path, frame rate) check every byte
-  they change and leave a differing build alone.
-- [Rust](https://rustup.rs) (the toolchain is pinned in `rust-toolchain.toml`; rustup fetches it), and the
-  **Visual Studio Build Tools** with "Desktop development with C++" (MSVC and a Windows SDK).
-- For DLSS: NVIDIA's **Streamline SDK** (below). You download it yourself; nothing of NVIDIA's is in this
-  repository.
-
-## Build
-
-```powershell
-git clone https://github.com/whiteh4cker-tr/VIctory_sm86
-cd VIctory_sm86
-cargo build --release --locked -p victory
-```
-
-The diagnostics build (frame timelines, captures, GPU timing) is optional:
-`cargo build --locked --profile diag -p victory --features diagnostics`.
-
-## Set up
-
-1. **Point it at your copy.** Copy `victory.example.toml` to `victory.toml` (git-ignored) and set `game_dir` to
-   your dump's folder. Keep your files **outside** this repository; the tools refuse otherwise.
-
-   ```toml
-   [paths]
-   game_dir = 'D:\Games\MyDump'
-   ```
-
-2. **DLSS (optional, recommended on RTX).** Download the Streamline SDK release from
-   <https://github.com/NVIDIA-RTX/Streamline/releases> (tested: `streamline-sdk-v2.14.16.zip`; it comes under
-   NVIDIA's RTX SDK license, which you accept yourself), unpack it **outside** the repository, and point VIctory_sm86
-   at its `bin\x64` folder:
-
-   ```powershell
-   [Environment]::SetEnvironmentVariable('VICTORY_STREAMLINE_DIR', 'D:\sdk\streamline-sdk-v2.14.16\bin\x64', 'User')
-   ```
-
-   Check it without the title: `target\release\victory.exe upscaler-check --device` (and `--present` for Frame
-   Generation). Details: [docs/dlss.md](docs/dlss.md). Without Streamline the launcher runs without DLSS.
-
-   **Frame Generation on RTX 30 and 20** (optional; RTX 40 and later need nothing): NVIDIA's DLSS-G is Ada-only,
-   so take `sdli1995/dlssg_for_sm86` (MIT; binaries only, **not** in this repository), unpack its release so that
-   `version.dll`, `dlssg_sm86.ini` and the `dlssg_sm86` folder sit together, and point VIctory_sm86 at that folder:
-
-   ```powershell
-   [Environment]::SetEnvironmentVariable('VICTORY_DLSSG_SM86_DIR', 'D:\sdk\dlssg_for_sm86-0.4.2', 'User')
-   ```
-
-   It needs driver R580 or newer. Without the variable the folder is searched for in the working directory and
-   beside `victory.exe` (the repository root works for a `target` release build; the files are git-ignored).
-   VIctory_sm86 loads the add-on before Streamline, and makes the D3D12 device on the GPU the add-on uses (CUDA
-   device 0) — on a PC with two NVIDIA GPUs the default adapter can be the other one, and frame generation then
-   never starts.
-
-3. **Translate the shaders ahead** (a few minutes, once per new build of VIctory_sm86):
-
-   ```powershell
-   $env:VICTORY_HOST_WAVE = '32'   # NVIDIA runs 32-lane waves; leave it out on AMD
-   target\release\victory.exe shaders
-   ```
-
-## Run
-
-The short way is the built-in launcher:
-
-```powershell
-target\release\victory.exe play 'D:\Games\MyDump\game_scarlett_master.exe'
-```
-
-or put `victory.exe` beside `game_scarlett_master.exe` and double-click it. The PowerShell launcher has the same
-settings and more options:
-
-```powershell
-.\scripts\play-VIctory_sm86.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
-```
-
-| Option | What |
-|---|---|
-| *(none)* | Series X profile, 2560x1440, DLSS Quality (if Streamline is set up), no frame-rate cap, all fixes on |
-| `-Dlss off` / `dlaa` / `balanced` / `performance` | the title's own upscaling, or another DLSS mode |
-| `-FrameGen` | DLSS Frame Generation (RTX 40 or later, or RTX 30 / 20 with the add-on; about +1.4 GB of VRAM) |
-| `-FrameGenX 2..6` | frames shown per rendered frame with `-FrameGen` (the card's maximum wins) |
-| `-NoFrameGenReady` | do not make frame generation ready at start; only `-FrameGen` turns it on |
-| `-Fps 30` / `60` / `1000` | frame-rate cap; 1000 is the default (no cap), 30 is the title's own |
-| `-SeriesS` | the Series S profile: 1280x720 inside, faster, softer |
-| `-Res 1080to1440` / `4k` | scene at 1080p upscaled by the title / the stock 3840x2160 output |
-| `-Build diag` | the diagnostics build |
-| `-More @{VICTORY_X='1'}` | add or override any switch |
-
-In the game: **F1** is the settings menu (Up/Down pick, Left/Right change, Enter runs the line), **F3** shows and
-hides the stats panel. The `victory play` options mirror the launcher: `--res`, `--dlss`, `--framegen N`,
-`--no-framegen-ready`, `--fps`, `--series-s` and `--set VICTORY_X=1`.
-
-Full screen: `VICTORY_FULLSCREEN=1` (or the F1 menu) makes the window borderless at the monitor's size;
-`VICTORY_FULLSCREEN_RES=2560x1440` asks for another size. The older `.\scripts\fullscreen.ps1` still works.
-
-Logs go to `%LOCALAPPDATA%\victory\logs`, saves to `%LOCALAPPDATA%\victory\data`. Close the game window to quit.
-
-### Warming up (once per build or driver)
-
-The first run of a build compiles pipelines while playing and stutters. Runs write down every pipeline the title
-makes (`VICTORY_PIPELINE_BOOK=1`, set by the launcher); afterwards make them all ahead:
-
-```powershell
-$env:VICTORY_HOST_WAVE = '32'
-target\release\victory.exe warm
-```
-
-The NVIDIA driver keeps its compiled pipelines **per program path**: a build run from another folder starts cold.
-
-## Switches worth knowing
-
-Every `VICTORY_...` switch is described in a comment where the code reads it. The launcher's full set is in
-`scripts/play-VIctory_sm86.ps1`; these are the ones VIctory_sm86 added or changed:
-
-| Switch | Launcher | What |
+| 阶段 | 工作内容 | 验证 |
 |---|---|---|
-| `VICTORY_DLSS`, `VICTORY_DLSS_MODE` | `quality` | DLSS Super Resolution through the title's FidelityFX dispatch |
-| `VICTORY_FRAMEGEN` | ready (`-FrameGen` turns on) | DLSS Frame Generation, with the picture before the HUD tagged |
-| `VICTORY_FRAMEGEN_X` | `0` (ready, off) | frames shown per rendered frame: 2-6, or 0 for ready but off |
-| `VICTORY_FPS_LINE` | off | FPS line at the top left; `1` shows it |
-| `VICTORY_PANEL` | off | F3 stats panel in every build |
-| `VICTORY_FULLSCREEN`, `VICTORY_FULLSCREEN_RES` | off | borderless fullscreen at the monitor's size, or `WxH` |
-| `VICTORY_IME_ENGLISH` | off | switch to the en-US keyboard layout while the game has focus |
-| `VICTORY_MOUSE_CAPTURE`, `VICTORY_MOUSE_WARP` | off | keep the pointer inside and read relative motion; recentre it |
-| `VICTORY_DUALSENSE` | auto | PS5 pads from HID: `0` off, `1` beside XInput |
-| `VICTORY_WATER_LIGHT` | off | run the tiled water light (green water, dark blocks) |
-| `VICTORY_NATIVE_1440P` | on | Series X renders and outputs 2560x1440 (image patched) |
-| `VICTORY_SOFT_VIEWS` | `copies` | the title's tiled-heap page mappings kept without Windows views: no freezes at scene cuts |
-| `VICTORY_WC_NO_BACK`, `_MIN_KB` | `1`, `1024` | shader writes into big write-combined copies are not copied back |
-| `VICTORY_AMBIENT`, `VICTORY_AMBIENT_SPECULAR` | `0.8`, `1` | estimates of indirect light and of reflections (no ray tracing) |
-| `VICTORY_EARLY_DEPTH` | on | pixel programs keep the console's early depth test |
-| `VICTORY_PRELUDE_UPLOADS`, `VICTORY_SHOW_NEW_LATER`, `VICTORY_TABLED_REREAD` | on | texture upload order and slot changes (flicker, device losses) |
-| `VICTORY_SYNC_IN_PLACE`, `VICTORY_SPANS_QUICK`, `VICTORY_HEAP_SYNC_AT_SUBMIT` | on | cheaper descriptor-heap bookkeeping |
-| `VICTORY_PORT_CONSTANTS` | off | the title's constants heap read in place: less CPU, but on a 12 GB card the GPU then waits (slower overall) |
-| `VICTORY_FRAME_INTERVAL_MS`, `_US` | from `-Fps` | patch the title's own rate, or set our frame clock; the launcher sets `_US` |
-| `VICTORY_BVH_BUILDER` | off | the title's ray tracing (slow, broken) |
+| 4K 配置与 Stable2–6 | 比较纹理预算、同步等待和资源刷新；缩小 CPU 写入与 GPU 回读需要比较的范围，复用音频解码缓冲，记录异常帧的上下文 | 同一海岸存档复测；保留 64 KiB 缓冲配置 |
+| Stable7 | 为待处理写入范围建立索引，把 CPU 提交、资源刷新和读回耗时拆开记录 | 已采集实机场景和 120 秒参考样本 |
+| Stable8 / 8M | 按首次使用顺序预建主机渲染管线，统计已完成、在途和首次绘制时仍在等待的数量 | 预热轮每次排入 4,112 条；五轮包含顺序采集、开、关、关、开 |
+| Stable9 | 记录并重放静态采样器创建顺序，已重放的集合使用独立管线缓存 | RTX 5090 独立探针验证采样行为；游戏内画质及帧率收益待验证，默认关闭 |
+| Stable10 | 加入逐帧 CPU 工作分解，以及每 8 秒轮换的列表翻译、刷新并行度、工作线程等待实验 | Windows release 构建及定向测试通过；默认游玩配置不启用轮换 |
+| 纹理队列与光照实验 | 连续存储等待中的纹理槽位，移出队列锁后排序；间接光点阵可从 160 × 90 切到 80 × 46 | 队列相关的 48 项测试通过；光照实验默认关闭 |
 
-## How it works, and the findings
+同路线采集的 **23 个五秒窗口**中，纹理队列锁的累计等待中位数从 **55 降至 30 ms**，峰值从 **605 降至 67 ms**。短路线平均帧率为 21.53 → 21.10 FPS。这个改动的实测收益集中在锁竞争。[逐项结果与筛选方法](benchmarks/README.md)
 
-- [docs/architecture.md](docs/architecture.md): the layer's parts.
-- [docs/findings.md](docs/findings.md): measurements behind the choices.
-- [docs/dlss.md](docs/dlss.md): DLSS and Frame Generation.
-- [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md): the title's ray tracing and the light estimate.
-- [docs/replay.md](docs/replay.md): recording a frame and replaying it.
-- [docs/asset-policy.md](docs/asset-policy.md): what may and may not be in this repository.
+## 环境与构建
 
-## Contributing
+Windows x64、支持 AVX2 的 CPU、支持 Shader Model 6.6 和 mesh shaders 的 D3D12 GPU、SSD。安装 Rust（版本由仓库固定）及 Visual Studio 的「使用 C++ 的桌面开发」和 Windows SDK。4K DLSS 配置需要 RTX 显卡与 NVIDIA Streamline。自行准备合法取得的 Xbox Series v1.0.2.1 标题文件及 SDK。[Streamline 版本](https://github.com/NVIDIA-RTX/Streamline/releases) · [上游 DLSS 配置](docs/dlss.md)
 
-Issues and pull requests are welcome. Never attach or commit anything from the game: files, dumps, shader dumps
-or extracted data. Describe faults technically. `cargo xtask policy` (also the pre-commit hook in `.githooks/`)
-checks the asset policy.
+```powershell
+git clone https://github.com/yfwang12/Victory_yf86.git
+cd Victory_yf86
+cargo build --release --locked -p victory
+cargo test --release --locked -p victory-gpu --lib descriptor::host::tests::
+```
 
-## Credits
+## 运行 4K 配置
 
-A tree of other people's work with more on top; the history is kept, and commits taken from elsewhere name the
-commit and its author.
+把下面两处示例路径换成本机标题文件和 Streamline 的 `bin\x64` 目录。首次可在命令末尾加 `-CheckOnly` 检查路径。
 
-- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its contributors: the loader, the runtime
-  services, the Direct3D 12 back end and the shader recompiler.
-- **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)** and the people whose pull requests it carries.
-- **[avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX)**: the submission line, write
-  guards, relay and much of the speed work this fork starts from.
-- **[codec-d/cool_fox](https://github.com/codec-d/cool_fox)**: the base this fork was taken from.
-- **[DexNom/VIctory](https://github.com/DexNom/VIctory)**: native 1440p output, the FidelityFX path on Series X,
-  ray tracing fixes.
-- **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**: the light estimate, renderer
-  ports (constants heap in place, heap records), texture upload order, the frame rate switch; ported commits name
-  their source.
-- **[FQY55kai/ZJOU-VICTORY](https://github.com/FQY55kai/ZJOU-VICTORY)**, **[myokex/victory-amd](https://github.com/myokex/victory-amd)**
-  (with Spexivus, joroyt and tightfall), Joshua Odom, **Geckomacabre** and **cxy0072019-sketch**.
-- **[XCL](https://github.com/ivall/xcl)** (GPL-2.0-only) was read for how the same title behaves under another
-  layer; no code of it is here.
-- **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)** and its contributors
-  (superboynick, Blitzball996, LucaruluDev): the F1 settings menu, live 2x-6x frame generation, built-in
-  `victory play`, window/input controls, PS5 pads, the stats panel in every build and the open-water fix. The
-  NVIDIA SDK downloader from that fork is not included.
-- **[sdli1995/dlssg_for_sm86](https://github.com/sdli1995/dlssg_for_sm86)** (MIT) makes DLSS Frame Generation
-  run on RTX 30 and 20; its release is loaded at run time from a folder you supply, and nothing of it is here.
-- NVIDIA Streamline, DLSS and Reflex are NVIDIA's; they are loaded at run time from a folder you supply.
-- Much of this fork's code was written with [Claude Code](https://claude.com/claude-code).
+```powershell
+.\scripts\play-yf86.ps1 -Title 'E:\Games\MyTitle\game_scarlett_master.exe' -Streamline 'E:\SDK\Streamline\bin\x64'
+```
 
-## License
+脚本启用 4K 输出、DLSS Quality、80% 纹理预算和 32 ms 管线等待。默认将配置、日志、缓存和存档放在 `%LOCALAPPDATA%\Victory_yf86` 下。启动前会备份该目录中已有的标题存档。可用 `-State` 指定独立测试目录。
 
-GPL-3.0-or-later, as VIctory. See [LICENSE](LICENSE); the one file that is not covered is named in
-[docs/asset-policy.md](docs/asset-policy.md).
+## 当前进度 · 2026-11-29
+
+38 分钟全屏长测已完成。另一次旧存档剧情测试中，中文字幕连续推进，录到了声音。高速移动时的白屏、局部色块和对白中断仍需在同一路段复测，持续 30 FPS 仍是目标。[后期各轮记录](benchmarks/late-runs.json)
+
+## 来源与许可
+
+本分支从 `VIctory_sm86@bb46747` 开始；原作者、贡献者及各项移植工作的署名保存在[上游 README](README.upstream.md#credits)。代码沿用 GPL-3.0-or-later，格式常量表的例外见[资源说明](docs/asset-policy.md)。[许可证](LICENSE)

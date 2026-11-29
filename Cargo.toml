@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "apps/*", "xtask"]
+members = ["crates/victory-core", "crates/victory-formats", "crates/victory-game", "crates/victory-gpu", "crates/victory-hle", "crates/victory-loader", "crates/victory-pe", "crates/victory-pipeline", "crates/victory-shader", "apps/victory", "xtask"]
 # Fixtures are standalone crates built on demand by integration tests.
 exclude = ["tests/fixtures"]
 
