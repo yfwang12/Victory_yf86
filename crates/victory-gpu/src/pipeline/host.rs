@@ -600,8 +600,12 @@ impl HostPipeline {
             }
         };
         // Not from the library if it has static samplers (their places in the
-        // driver's table differ between runs: `library::with_static_samplers`).
-        let _samplers = super::library::with_static_samplers(!samplers.is_empty());
+        // driver's table differ between runs: `library::with_static_samplers`),
+        // unless they were replayed at this run's start in a fixed order
+        // (`VICTORY_STATIC_SAMPLER_REPLAY=1`, `library::samplers_stable`).
+        let stable = super::library::samplers_stable(compute.is_some(), &samplers);
+        let _samplers = super::library::with_static_samplers(!samplers.is_empty() && !stable);
+        let _replayed = super::library::with_replayed_samplers(stable);
         let code = |i: usize| {
             stages.get(i).and_then(|(s, _)| s.translated()).map_or(
                 D3D12_SHADER_BYTECODE::default(),
@@ -1018,6 +1022,53 @@ fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
     }
     // SAFETY: a translation's own bytes, alive while its shader is.
     unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
+}
+
+/// At the device's start, before any pipeline (round 12,
+/// `VICTORY_STATIC_SAMPLER_REPLAY=1`): one root signature with each set of
+/// static samplers earlier runs had, in the order they were first seen
+/// (`library::replay_lines`), kept for the run, so that the card's table
+/// holds them in the same places in every run (`library::sampler_replay_on`).
+/// Stops at the first set that cannot be made: those after it would not
+/// have their places.
+pub(crate) fn replay_static_samplers(device: &ID3D12Device) {
+    if !super::library::sampler_replay_on() {
+        return;
+    }
+    let began = std::time::Instant::now();
+    let lines = super::library::replay_lines();
+    let listed = lines.len();
+    let (mut made, mut samplers) = (Vec::with_capacity(listed), 0usize);
+    let mut stopped = None;
+    for line in lines {
+        let Some((compute, set)) = super::library::sampler_set_of(&line) else {
+            stopped = Some("a set that does not read");
+            break;
+        };
+        match root_signature(device, &[], &set, compute) {
+            Ok((root, _)) => {
+                // Kept for the run: its samplers keep their places.
+                std::mem::forget(root);
+                samplers += set.len();
+                made.push(line);
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "a static sampler set of the replay was refused");
+                stopped = Some("a set refused");
+                break;
+            }
+        }
+    }
+    let replayed = made.len();
+    super::library::replayed(made);
+    tracing::info!(
+        listed,
+        replayed,
+        samplers,
+        stopped = stopped.unwrap_or("no"),
+        ms = began.elapsed().as_millis() as u64,
+        "static samplers replayed in their order (VICTORY_STATIC_SAMPLER_REPLAY=1)"
+    );
 }
 
 fn root_signature(

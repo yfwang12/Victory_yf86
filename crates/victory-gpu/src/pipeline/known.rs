@@ -240,17 +240,78 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         let Some(entry) = entries.get(n) else { continue };
         each(*n, None);
         let began = std::time::Instant::now();
-        let made = parse(entry, &mut read)
+        let made = parse(entry, &mut |stage, hash| Some(super::shader(stage, &read(hash)?)))
             .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
             .is_some();
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
     }
 }
 
+/// A pipeline's entry: its shaders (each from `shader_of`, given its stage
+/// and hash) and its graphics state.
+/// The pipelines `keys` name (as the early list has them), as the book
+/// describes them: `each` is called once per key, in the order of `keys`,
+/// with its shaders and graphics state, or `None` where the book does not
+/// hold it whole (never written down, a container missing, an entry of an
+/// older form). Each container is read once however many pipelines share
+/// it. For the prewarming (`super::prewarm`), which makes them before the
+/// title creates them.
+#[allow(clippy::type_complexity)]
+pub(super) fn described(
+    dir: &Path,
+    keys: &[String],
+    mut each: impl FnMut(&str, Option<(Vec<Arc<Shader>>, Option<Box<GraphicsState>>)>),
+) {
+    // The entry of each wanted key, by its place in `keys`.
+    let mut rank: HashMap<[u8; 16], usize> = HashMap::with_capacity(keys.len());
+    for (n, key) in keys.iter().enumerate() {
+        if let Some(id) = id_of(key) {
+            rank.entry(id).or_insert(n);
+        }
+    }
+    let mut entries: Vec<Option<Vec<u8>>> = vec![None; keys.len()];
+    walk_pipelines(dir, |_, bytes| {
+        if let Some(&n) = bytes.first_chunk::<16>().and_then(|id| rank.get(id))
+            && entries[n].is_none()
+        {
+            entries[n] = Some(bytes.to_vec());
+        }
+    });
+    let mut places = HashMap::new();
+    walk_shaders(dir, |stage, hash, at, len| drop(places.insert(hash, (stage, at, len))));
+    let mut file = std::fs::File::open(dir.join(SHADERS)).ok();
+    let mut made: HashMap<[u8; 32], Option<Arc<Shader>>> = HashMap::new();
+    let mut shader_of = |stage: &'static str, hash: &[u8; 32]| -> Option<Arc<Shader>> {
+        made.entry(*hash)
+            .or_insert_with(|| {
+                let &(_, at, len) = places.get(hash)?;
+                let file = file.as_mut()?;
+                let mut bytes = vec![0; len as usize];
+                file.seek(SeekFrom::Start(at)).ok()?;
+                file.read_exact(&mut bytes).ok()?;
+                // (A container damaged on disk is not the title's.)
+                (blake3::hash(&bytes).as_bytes() == hash).then(|| super::shader(stage, &bytes))
+            })
+            .clone()
+    };
+    for (key, entry) in keys.iter().zip(&entries) {
+        each(key, entry.as_deref().and_then(|e| parse(e, &mut shader_of)));
+    }
+}
+
+/// The 16 bytes an early-list key (32 hex digits) is written down as.
+fn id_of(key: &str) -> Option<[u8; 16]> {
+    let mut id = [0u8; 16];
+    for (at, b) in id.iter_mut().enumerate() {
+        *b = u8::from_str_radix(key.get(2 * at..2 * at + 2)?, 16).ok()?;
+    }
+    Some(id)
+}
+
 #[allow(clippy::type_complexity)]
 fn parse(
     entry: &[u8],
-    read: &mut impl FnMut(&[u8; 32]) -> Option<Vec<u8>>,
+    shader_of: &mut impl FnMut(&'static str, &[u8; 32]) -> Option<Arc<Shader>>,
 ) -> Option<(Vec<Arc<Shader>>, Option<Box<GraphicsState>>)> {
     let mut rest = entry.get(16..)?;
     let (&count, after) = rest.split_first()?;
@@ -261,7 +322,7 @@ fn parse(
         rest = after;
         let mut hash = [0; 32];
         hash.copy_from_slice(&head[1..]);
-        shaders.push(super::shader(STAGES.get(usize::from(head[0]))?, &read(&hash)?));
+        shaders.push(shader_of(STAGES.get(usize::from(head[0]))?, &hash)?);
     }
     let (&graphics, rest) = rest.split_first()?;
     let g = match graphics {
@@ -450,6 +511,13 @@ mod tests {
         assert_eq!(back.describe(), g.describe());
         assert!(GraphicsState::get(&bytes[..bytes.len() - 1]).is_none());
         assert!(GraphicsState::get(&bytes[..9]).is_none());
+    }
+
+    #[test]
+    fn keys_are_read_as_their_sixteen_bytes() {
+        assert_eq!(id_of(&"0a".repeat(16)), Some([10; 16]));
+        assert_eq!(id_of("0a0b"), None);
+        assert_eq!(id_of(&"zz".repeat(16)), None);
     }
 
     #[test]

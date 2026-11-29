@@ -48,6 +48,14 @@ pub(crate) struct Pending {
     scene_input: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
+    /// Queued by the prewarming (`super::prewarm`) before the title created
+    /// it (round 11 statistics).
+    pub(super) prewarmed: AtomicBool,
+    /// Round 11 statistics (`super::entry`), so that a draw that finds it not
+    /// made takes no lock: its kind once looked up (0 not yet, else the kind
+    /// plus 1), and the spans that counted it already (bits).
+    pub(super) stat_kind: AtomicU8,
+    pub(super) stat_seen: AtomicU8,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -172,6 +180,9 @@ impl Pending {
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+            prewarmed: AtomicBool::new(false),
+            stat_kind: AtomicU8::new(0),
+            stat_seen: AtomicU8::new(0),
         }
     }
 
@@ -179,11 +190,44 @@ impl Pending {
         &self.key
     }
 
+    /// Whether it is made (with a host pipeline or refused).
+    pub(super) fn is_made(&self) -> bool {
+        self.made.get().is_some()
+    }
+
+    /// Whether `other` is made from the very same: the same containers (the
+    /// shader table holds one per content, by its whole BLAKE3) in the same
+    /// stages, and a graphics state described alike. The key alone holds only
+    /// the first 8 bytes of each container's hash. For the prewarming
+    /// (`super::prewarm`), which hands one to every title pipeline that is it.
+    pub(super) fn same(&self, other: &Pending) -> bool {
+        self.key == other.key
+            && self.shaders.len() == other.shaders.len()
+            && self.shaders.iter().zip(&other.shaders).all(|(a, b)| Arc::ptr_eq(a, b) && a.stage == b.stage)
+            && match (&self.graphics, &other.graphics) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.describe() == b.describe(),
+                _ => false,
+            }
+    }
+
+    /// Whether it is ever made: shaders, and not left out on purpose.
+    pub(super) fn makes(&self) -> bool {
+        !self.shaders.is_empty() && self.left_out.is_none()
+    }
+
     fn make(&self) {
         self.made.get_or_init(|| {
             let began = Instant::now();
             let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
+            // (Round 11 statistics: the kind for the runs after, and the
+            // whole making's time by the library's way.)
+            let path = super::library::take_path();
+            if made.is_some() && path != 0 {
+                super::library::note_kind(&self.key, path == super::library::PATH_STATIC);
+            }
+            super::entry::made(path, began.elapsed());
             made
         });
         let (lock, done) = &DONE;
@@ -284,12 +328,21 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     // A still-pending pipeline was requested by the title too. Prewarm it
     // on the next launch, even if this run never got to use it.
-    if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
+    let first = !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed);
+    if first {
         super::library::note_used(&p.key);
     }
-    if p.made.get().is_none() {
+    let made_before = p.made.get().is_some();
+    if !made_before {
         start(p, REQUESTED);
         wait(p, crate::frame::current());
+    }
+    let made_after = p.made.get().is_some();
+    if first {
+        super::entry::first_use(p, made_before, made_after);
+    }
+    if !made_after {
+        super::entry::not_made(p);
     }
     p.made.get()?.as_ref()
 }
@@ -315,6 +368,19 @@ pub(crate) fn early(p: &Arc<Pending>) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, if p.scene_input { REQUESTED } else { EARLY });
     }
+}
+
+/// Queues `p` as one an earlier run drew with, before the title has created
+/// it (`super::prewarm`): behind what draws ask for, beside the pipelines
+/// started at creation, and among the slow ones if it is known to take long
+/// ([`slow_limit`]). Whether it was queued.
+pub(super) fn prewarm(p: &Arc<Pending>) -> bool {
+    if !p.makes() || p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED {
+        return false;
+    }
+    p.prewarmed.store(true, Ordering::Relaxed);
+    start(p, EARLY);
+    true
 }
 
 /// Whether the frame's budget is one for all threads together: a thread
@@ -488,6 +554,26 @@ impl Queue {
 }
 
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
+
+/// The pipelines queued and not taken by a worker yet (round 11 statistics,
+/// once, at the world's first frame): each one's key and whether the
+/// prewarming queued it.
+pub(super) fn queued() -> Vec<(String, bool)> {
+    let queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    // (A promoted early one stays in `early` beside its place in
+    // `requested`: each once.)
+    let mut seen = std::collections::HashSet::new();
+    queue
+        .screen
+        .iter()
+        .chain(&queue.requested)
+        .chain(&queue.early)
+        .chain(&queue.slow)
+        .filter(|p| p.queue_state.load(Ordering::Relaxed) != MAKING && p.made.get().is_none())
+        .filter(|p| seen.insert(Arc::as_ptr(p)))
+        .map(|p| (p.key.clone(), p.prewarmed.load(Ordering::Relaxed)))
+        .collect()
+}
 static AVAILABLE: Condvar = Condvar::new();
 
 /// Start or promote work for a draw without waiting behind the entire early
