@@ -56,6 +56,37 @@ cargo test --release --locked -p victory-gpu --lib descriptor::host::tests::
 
 38 分钟全屏长测已完成。另一次旧存档剧情测试中，中文字幕连续推进，录到了声音。高速移动时的白屏、局部色块和对白中断仍需在同一路段复测，持续 30 FPS 仍是目标。[后期各轮记录](benchmarks/late-runs.json)
 
+## Contributors
+
+本分支基于 [whiteh4cker-tr/VIctory_sm86](https://github.com/whiteh4cker-tr/VIctory_sm86)。以下保留 sm86 的[原文署名](https://github.com/whiteh4cker-tr/VIctory_sm86/blob/cbd01d5dfd4090d62e2522f3eadb4ee75ade54c9/README.md#credits)及各自的贡献说明。[查看 sm86 提交贡献者](https://github.com/whiteh4cker-tr/VIctory_sm86/graphs/contributors)
+
+> A tree of other people's work with more on top; the history is kept, and commits taken from elsewhere name the
+> commit and its author.
+>
+> - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its contributors: the loader, the runtime
+>   services, the Direct3D 12 back end and the shader recompiler.
+> - **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)** and the people whose pull requests it carries.
+> - **[avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX)**: the submission line, write
+>   guards, relay and much of the speed work this fork starts from.
+> - **[codec-d/cool_fox](https://github.com/codec-d/cool_fox)**: the base this fork was taken from.
+> - **[DexNom/VIctory](https://github.com/DexNom/VIctory)**: native 1440p output, the FidelityFX path on Series X,
+>   ray tracing fixes.
+> - **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**: the light estimate, renderer
+>   ports (constants heap in place, heap records), texture upload order, the frame rate switch; ported commits name
+>   their source.
+> - **[FQY55kai/ZJOU-VICTORY](https://github.com/FQY55kai/ZJOU-VICTORY)**, **[myokex/victory-amd](https://github.com/myokex/victory-amd)**
+>   (with Spexivus, joroyt and tightfall), Joshua Odom, **Geckomacabre** and **cxy0072019-sketch**.
+> - **[XCL](https://github.com/ivall/xcl)** (GPL-2.0-only) was read for how the same title behaves under another
+>   layer; no code of it is here.
+> - **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)** and its contributors
+>   (superboynick, Blitzball996, LucaruluDev): the F1 settings menu, live 2x-6x frame generation, built-in
+>   `victory play`, window/input controls, PS5 pads, the stats panel in every build and the open-water fix. The
+>   NVIDIA SDK downloader from that fork is not included.
+> - **[sdli1995/dlssg_for_sm86](https://github.com/sdli1995/dlssg_for_sm86)** (MIT) makes DLSS Frame Generation
+>   run on RTX 30 and 20; its release is loaded at run time from a folder you supply, and nothing of it is here.
+> - NVIDIA Streamline, DLSS and Reflex are NVIDIA's; they are loaded at run time from a folder you supply.
+> - Much of this fork's code was written with [Claude Code](https://claude.com/claude-code).
+
 ## 来源与许可
 
 本分支从 `VIctory_sm86@bb46747` 开始；原作者、贡献者及各项移植工作的署名保存在[上游 README](README.upstream.md#credits)。代码沿用 GPL-3.0-or-later，格式常量表的例外见[资源说明](docs/asset-policy.md)。[许可证](LICENSE)
