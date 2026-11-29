@@ -1,0 +1,42 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory, Position=0)] [string] $Title,
+    [string] $Runtime = (Join-Path $PSScriptRoot '..\target\release\victory.exe'),
+    [string] $State = (Join-Path $env:LOCALAPPDATA 'Victory_yf86'),
+    [string] $Streamline = $env:VICTORY_STREAMLINE_DIR,
+    [switch] $CheckOnly
+)
+$ErrorActionPreference = 'Stop'
+$program = (Get-Item -LiteralPath $Runtime -ErrorAction Stop).FullName
+$titleFile = Get-Item -LiteralPath $Title -ErrorAction Stop
+if ($titleFile.PSIsContainer -or $titleFile.Name -ne 'game_scarlett_master.exe') { throw 'Pass the path to game_scarlett_master.exe.' }
+$game = $titleFile.DirectoryName
+if (!(Test-Path -LiteralPath (Join-Path $game 'shaders.rpf') -PathType Leaf)) { throw 'Missing shaders.rpf in the title directory.' }
+if (!$Streamline -or !(Test-Path -LiteralPath (Join-Path $Streamline 'sl.common.dll') -PathType Leaf)) { throw 'Pass -Streamline with the Streamline bin\x64 directory.' }
+$stateRoot = [IO.Path]::GetFullPath($State)
+if ($CheckOnly) { Write-Output 'Runtime, title, shader archive and Streamline paths verified.'; return }
+
+$env:VICTORY_GAME_DIR = $game
+$env:VICTORY_STREAMLINE_DIR = (Get-Item -LiteralPath $Streamline).FullName
+$env:VICTORY_CACHE_DIR = Join-Path $stateRoot 'cache'
+$env:VICTORY_PROFILE_DIR = Join-Path $stateRoot 'profile'
+$env:VICTORY_DATA_DIR = Join-Path $stateRoot 'data'
+[IO.Directory]::CreateDirectory($env:VICTORY_PROFILE_DIR) | Out-Null
+$save = Join-Path $env:VICTORY_DATA_DIR '7952987A\saves'
+if (Test-Path -LiteralPath $save -PathType Container) {
+    $backups = [IO.Directory]::CreateDirectory((Join-Path $stateRoot 'backups'))
+    Copy-Item -LiteralPath $save -Recurse -Destination (Join-Path $backups.FullName ([Guid]::NewGuid().ToString('N')))
+}
+$awake = Join-Path $env:VICTORY_PROFILE_DIR 'card-awake.txt'
+if (!(Test-Path -LiteralPath $awake)) { [IO.File]::WriteAllText($awake, 'on') }
+$settings = @(
+    'VICTORY_HOST_WAVE=32', 'VICTORY_FULLSCREEN=1', 'VICTORY_STREAMLINE_PRESENT=1',
+    'VICTORY_AMBIENT_ONCE=1', 'VICTORY_REFRESH_BATCH=1', 'VICTORY_FRAME_TIMES=1',
+    'VICTORY_PIPELINE_WAIT_MS=32', 'VICTORY_CARD_BUFFERS_MIN_KB=64', 'VICTORY_LOG_CONSOLE=0',
+    'VICTORY_RESOURCE_LOG_SAMPLE=1', 'VICTORY_AUDIO_TIMES=1', 'VICTORY_SYNC_BUDGET_MS=8',
+    'VICTORY_AUDIO_RESPONSIVE=1', 'VICTORY_CARD_AWAKE=live', 'VICTORY_TEXTURE_ROOM_PERCENT=80'
+)
+$launch = @('play', $titleFile.FullName, '--res', '4k', '--dlss', 'quality', '--fps', '60', '--no-framegen-ready')
+foreach ($setting in $settings) { $launch += @('--set', $setting) }
+& $program @launch
+exit $LASTEXITCODE
