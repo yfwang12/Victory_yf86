@@ -690,7 +690,9 @@ impl Work for Job {
         }
         // (The mark was this submission's alone.)
         crate::heap_marks::set_mark(0);
-        STATS[BUSY].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        let busy = began.elapsed().as_micros() as u64;
+        STATS[BUSY].fetch_add(busy, Relaxed);
+        crate::frametrial::add(crate::frametrial::SUB_US, busy);
     }
 }
 
@@ -938,7 +940,9 @@ pub(super) fn present(
     let began = Instant::now();
     let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
     LANE.wait_presents(frames_most());
-    STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+    let waited = began.elapsed().as_micros() as u64;
+    STATS[AT_PRESENT].fetch_add(waited, Relaxed);
+    crate::frametrial::add(crate::frametrial::WAIT_US, waited);
 }
 
 /// For the frame-rate line.
