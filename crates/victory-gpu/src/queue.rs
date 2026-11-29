@@ -990,6 +990,8 @@ extern "system" fn present(
             }
         }
     }
+    #[cfg(windows)]
+    crate::pipeline::world_frame(frame, crate::draw::drawn());
     #[cfg(all(windows, feature = "diagnostics"))]
     {
         crate::capture::frame_drew(frame, crate::draw::drawn());

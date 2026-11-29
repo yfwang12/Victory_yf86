@@ -152,7 +152,9 @@ pub(crate) fn wanted(n: u64) -> bool {
     // run, so single frames cannot be compared between runs).
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
     let in_world = world_on() && first != u64::MAX && n > first && (n - first).is_multiple_of(8);
-    folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world)
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let every = *EVERY.get_or_init(|| std::env::var("VICTORY_SAMPLE_FRAMES").ok().and_then(|s| s.parse().ok()).unwrap_or(0));
+    folder().is_some() && ((every > 0 && n.is_multiple_of(every)) || n.is_power_of_two() || listed(n) || before_world || in_world)
 }
 
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
@@ -728,6 +730,10 @@ pub(crate) fn probe(
     list: &ID3D12GraphicsCommandList,
     texture: &ID3D12Resource,
 ) -> Option<ID3D12Resource> {
+    probe_reusing(device, list, texture, None)
+}
+
+fn probe_reusing(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, texture: &ID3D12Resource, reuse: Option<ID3D12Resource>) -> Option<ID3D12Resource> {
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
     if !matches!(d.Format.0, 27..=29 | 87 | 90 | 91) {
@@ -750,10 +756,10 @@ pub(crate) fn probe(
         Type: D3D12_HEAP_TYPE_READBACK,
         ..Default::default()
     };
-    let mut buffer: Option<ID3D12Resource> = None;
+    let mut buffer = reuse;
     // SAFETY: plain creation; an open list; locations naming live resources.
     unsafe {
-        device
+        if buffer.is_none() { device
             .CreateCommittedResource(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
@@ -762,7 +768,7 @@ pub(crate) fn probe(
                 None,
                 &mut buffer,
             )
-            .ok()?;
+            .ok()?; }
         let buffer = buffer?;
         for i in 0..GRID * GRID {
             let (x, y) = (
@@ -803,6 +809,57 @@ pub(crate) fn probe(
             list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&pixel));
         }
         Some(buffer)
+    }
+}
+
+/// Optional frame samples used by the long-session test. Retain each readback until
+/// its submission completes, and drop a sample rather than waiting for the GPU.
+struct ScreenGrid {
+    pending: std::collections::VecDeque<(u64, u64, ID3D12Resource)>,
+    file: std::io::BufWriter<std::fs::File>,
+    count: u64,
+}
+fn screen_grid() -> Option<&'static std::sync::Mutex<ScreenGrid>> {
+    static S: std::sync::OnceLock<Option<std::sync::Mutex<ScreenGrid>>> = std::sync::OnceLock::new();
+    S.get_or_init(|| {
+        let file = std::fs::File::create(std::env::var_os("VICTORY_SCREEN_GRID")?).ok()?;
+        Some(std::sync::Mutex::new(ScreenGrid { pending: Default::default(), file: std::io::BufWriter::new(file), count: 0 }))
+    }).as_ref()
+}
+
+pub(crate) fn grid_on() -> bool { screen_grid().is_some() }
+
+pub(crate) fn grid_record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, source: &ID3D12Resource) -> Option<ID3D12Resource> {
+    use std::io::Write;
+    let mut grid = screen_grid()?.lock().ok()?;
+    let completed = crate::host::submissions().1;
+    let mut spare = None;
+    while grid.pending.front().is_some_and(|(_, fence, _)| *fence <= completed) {
+        let (frame, _, buffer) = grid.pending.pop_front()?;
+        // SAFETY: the GPU has finished the copies. Read the RGB bytes in each slot.
+        unsafe {
+            let mut data = std::ptr::null_mut();
+            if buffer.Map(0, None, Some(&mut data)).is_ok() {
+                let mut record = [0u8; 8 + 3 * (GRID * GRID) as usize];
+                record[..8].copy_from_slice(&frame.to_le_bytes());
+                for (i, out) in record[8..].chunks_exact_mut(3).enumerate() {
+                    out.copy_from_slice(std::slice::from_raw_parts(data.cast::<u8>().add(i * SLOT as usize), 3));
+                }
+                buffer.Unmap(0, None);
+                let _ = grid.file.write_all(&record);
+                grid.count += 1;
+                if grid.count % 64 == 0 { let _ = grid.file.flush(); }
+            }
+        }
+        spare = Some(buffer);
+    }
+    if grid.pending.len() >= 8 { return None; }
+    probe_reusing(device, list, source, spare)
+}
+
+pub(crate) fn grid_sent(frame: u64, fence: u64, buffer: ID3D12Resource) {
+    if let Some(g) = screen_grid() {
+        g.lock().unwrap_or_else(|e| e.into_inner()).pending.push_back((frame, fence, buffer));
     }
 }
 

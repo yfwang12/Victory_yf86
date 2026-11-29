@@ -1020,6 +1020,9 @@ fn create() -> windows::core::Result<Host> {
             ),
             "host D3D12 device ready"
         );
+        // Before any pipeline is made (round 12; off unless
+        // `VICTORY_STATIC_SAMPLER_REPLAY=1`).
+        crate::pipeline::replay_static_samplers(&device);
         Ok(Host {
             device,
             queue,
@@ -2282,6 +2285,20 @@ unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::Card
     }
 }
 
+/// Join adjacent compare dispatches, only when both the piece addresses and
+/// result indices are consecutive. The original per-range landing records
+/// are not touched, and each compared piece and flag remain identical.
+fn join_card_checks(span: &mut crate::shadow::CardSpan, at: u32, next: &crate::shadow::CardSpan, next_at: u32) -> bool {
+    if span.skew != next.skew || span.first.checked_add(span.pieces) != Some(next.first)
+        || at.checked_add(span.pieces) != Some(next_at) {
+        return false;
+    }
+    let Some(pieces) = span.pieces.checked_add(next.pieces) else { return false; };
+    span.pieces = pieces;
+    span.to = span.to.max(next.to);
+    true
+}
+
 /// Whether the pieces hashed again after ranges were sent up to a copy in
 /// the card's memory are hashed in runs of pieces that touch, each piece
 /// once (`VICTORY_CARD_REHASH_RUNS=1`; off by default), and not in a pass
@@ -2705,16 +2722,43 @@ fn landable(line: &[Option<u64>], completed: u64) -> usize {
 /// 64 KiB piece; the compare hashes the whole piece for each and stores
 /// the hash, so the second of them may find it stored already and not
 /// flag it.
-fn flagged_pieces(flags: &[(usize, u32, bool)]) -> Vec<(usize, u32)> {
-    let mut pieces: Vec<(usize, u32)> = flags.iter().filter(|f| f.2).map(|f| (f.0, f.1)).collect();
+fn flagged_pieces(flags: impl IntoIterator<Item = (usize, u32, bool)>) -> Vec<(usize, u32)> {
+    let mut pieces: Vec<(usize, u32)> = flags.into_iter().filter(|f| f.2).map(|f| (f.0, f.1)).collect();
     pieces.sort_unstable();
     pieces.dedup();
     pieces
 }
 
+/// The relative piece indices flagged anywhere in this copy's range.
+/// The list is sorted and unique, so only changed pieces need visiting.
+fn flagged_in_range(
+    pieces: &[(usize, u32)], copy: usize, first: u32, count: u32,
+) -> impl Iterator<Item = u32> + '_ {
+    let end = first.saturating_add(count);
+    let at = pieces.partition_point(|&piece| piece < (copy, first));
+    pieces[at..].iter().take_while(move |&&(of, p)| of == copy && p < end)
+        .map(move |&(_, p)| p - first)
+}
+
 #[cfg(test)]
 mod relay_tests {
-    use super::{flagged_pieces, landable};
+    #[test]
+    fn compare_dispatch_join_preserves_exact_flag_offsets() {
+        use crate::shadow::CardSpan;
+        let mut a = CardSpan { from: 12, to: 65536, first: 0, pieces: 1, skew: 0 };
+        let b = CardSpan { from: 65540, to: 131070, first: 1, pieces: 1, skew: 0 };
+        assert!(super::join_card_checks(&mut a, 12, &b, 13));
+        assert_eq!((a.first, a.pieces), (0, 2));
+        let gap = CardSpan { first: 3, ..b };
+        assert!(!super::join_card_checks(&mut a, 12, &gap, 14));
+        assert!(!super::join_card_checks(&mut a, 12, &b, 14));
+        let c = CardSpan { first: 2, ..b };
+        assert!(!super::join_card_checks(&mut a, 12, &c, 15));
+        assert!(super::join_card_checks(&mut a, 12, &c, 14));
+        assert_eq!(a.pieces, 3);
+    }
+
+    use super::{flagged_in_range, flagged_pieces, landable};
 
     /// Two flights and what follows each: nothing of the second lands
     /// before the card has run it, and nothing behind a flight lands
@@ -2744,12 +2788,28 @@ mod relay_tests {
         // Copy a: piece 3 under two ranges, flagged under the first only;
         // piece 4 not flagged; copy b: piece 3 not flagged, piece 9 flagged.
         let flags = [(a, 3, true), (a, 4, false), (a, 3, false), (b, 3, false), (b, 9, true)];
-        let fetch = flagged_pieces(&flags);
+        let fetch = flagged_pieces(flags);
         assert!(fetch.contains(&(a, 3)));
         assert!(!fetch.contains(&(a, 4)));
         assert!(!fetch.contains(&(b, 3)));
         assert!(fetch.contains(&(b, 9)));
         assert_eq!(fetch.len(), 2);
+    }
+
+    #[test]
+    fn sparse_flags_select_every_overlapping_range_in_original_order() {
+        let flags = (0..8).flat_map(|copy| (0..5000).map(move |p| (copy, p, p % 137 == 3)));
+        let fetched = flagged_pieces(flags);
+        // Irregular overlapping ranges, including empty and unflagged ranges.
+        for copy in 0..9 {
+            for first in (0..5000).step_by(31) {
+                let count = (5147 - first).min(265);
+                let old: Vec<_> = (0..count).filter(|&p| fetched.binary_search(&(copy, first + p)).is_ok()).collect();
+                let new: Vec<_> = flagged_in_range(&fetched, copy, first, count).collect();
+                assert_eq!(new, old);
+            }
+        }
+        assert!(flagged_in_range(&fetched, 0, 0, 0).next().is_none());
     }
 }
 
@@ -2907,14 +2967,38 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    // Compact in the caller's existing allocation instead of allocating and
+    // copying a second vector on every submission/closure round.
+    let mut kept = 0;
+    for i in 0..ranges.len() {
+        let (from, to) = ranges[i];
+        if kept > 0 && from <= ranges[kept - 1].1 {
+            ranges[kept - 1].1 = ranges[kept - 1].1.max(to);
+        } else {
+            ranges[kept] = (from, to);
+            kept += 1;
         }
     }
-    *ranges = out;
+    ranges.truncate(kept);
+}
+
+/// Insert one interval into an already sorted, joined range set.
+fn join_one(ranges: &mut Vec<(usize, usize)>, (from, to): (usize, usize)) {
+    if from >= to { return; }
+    let first = ranges.partition_point(|r| r.1 < from);
+    let mut last = first;
+    let (mut lo, mut hi) = (from, to);
+    while last < ranges.len() && ranges[last].0 <= hi {
+        lo = lo.min(ranges[last].0);
+        hi = hi.max(ranges[last].1);
+        last += 1;
+    }
+    if first == last {
+        ranges.insert(first, (lo, hi));
+    } else {
+        ranges[first] = (lo, hi);
+        ranges.drain(first + 1..last);
+    }
 }
 
 /// Whether anything is in the air.
@@ -3217,6 +3301,77 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
     stale_of(spans)
 }
 
+/// Bound CPU work spent reconciling overlapping writes. When this is
+/// exhausted, the existing stale-range path waits for the relevant flights
+/// before refreshing those ranges. No draw or dirty range is discarded.
+fn sync_budget() -> Option<std::time::Duration> {
+    static LIMIT: OnceLock<Option<std::time::Duration>> = OnceLock::new();
+    *LIMIT.get_or_init(|| std::env::var("VICTORY_SYNC_BUDGET_MS").ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(|ms| std::time::Duration::from_millis(ms.min(100))))
+}
+
+#[cfg(test)]
+mod sync_budget_tests {
+    use super::SyncBudget;
+    use std::time::Duration;
+
+    #[test]
+    fn expensive_frames_use_bounded_merge_and_recover() {
+        let limit = Duration::from_millis(8);
+        let mut budget = SyncBudget::default();
+        budget.begin(10);
+        assert_eq!(budget.remaining(limit), limit);
+        assert!(!budget.avoid_blocking(limit));
+        budget.charge(Duration::from_millis(3), limit, false);
+        assert!(budget.avoid_blocking(limit));
+        budget.charge(Duration::from_millis(5), limit, false);
+        assert!(budget.remaining(limit).is_zero());
+        budget.begin(11);
+        assert!(budget.avoid_blocking(limit));
+        budget.charge(Duration::from_millis(1), limit, true);
+        budget.begin(12);
+        assert!(budget.avoid_blocking(limit));
+        budget.begin(13);
+        assert!(!budget.avoid_blocking(limit));
+    }
+}
+
+#[derive(Default)]
+struct SyncBudget {
+    frame: Option<u64>,
+    spent: std::time::Duration,
+    pressured: bool,
+    previous_pressure: bool,
+}
+
+impl SyncBudget {
+    fn begin(&mut self, frame: u64) {
+        if self.frame != Some(frame) {
+            self.previous_pressure = self.pressured;
+            self.pressured = false;
+            self.frame = Some(frame);
+            self.spent = std::time::Duration::ZERO;
+        }
+    }
+
+    fn remaining(&self, limit: std::time::Duration) -> std::time::Duration {
+        limit.saturating_sub(self.spent)
+    }
+
+    fn avoid_blocking(&self, limit: std::time::Duration) -> bool {
+        self.previous_pressure || self.spent >= limit / 4
+    }
+
+    fn charge(&mut self, elapsed: std::time::Duration, limit: std::time::Duration, deferred: bool) {
+        self.spent += elapsed;
+        self.pressured |= self.spent >= limit || deferred;
+    }
+}
+
+static SYNC_BUDGET_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
 /// Of `spans` (a copy shaders may be writing, and the span of what a
 /// submission refreshes of it), those [`stale_under_flights`] answers.
 fn stale_of(
@@ -3230,7 +3385,37 @@ fn stale_of(
         // title's ring of constants come here too, which were waited for
         // before: hundreds of short runs each, at about 1.5 us a run.
         let mut runs_left = if card_steps::stage() > 0 { 4096 } else { 512 };
-        spans.retain(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left));
+        if let Some(limit) = sync_budget() {
+            static BUDGET: OnceLock<Mutex<SyncBudget>> = OnceLock::new();
+            let mut budget = BUDGET.get_or_init(|| Mutex::new(SyncBudget::default()))
+                .lock().unwrap_or_else(|e| e.into_inner());
+            budget.begin(crate::frame::current());
+            spans.retain(|(shadow, from, to)| {
+                let left = budget.remaining(limit);
+                if left.is_zero() {
+                    let began = std::time::Instant::now();
+                    let needs_wait = shadow.stale_under_writes(*from, *to - *from);
+                    SYNC_BUDGET_STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    if needs_wait {
+                        SYNC_BUDGET_STATS[1].fetch_add(1, Ordering::Relaxed);
+                        budget.pressured = true;
+                    }
+                    return needs_wait;
+                }
+                let began = std::time::Instant::now();
+                let avoid_blocking = budget.avoid_blocking(limit);
+                let needs_wait = shadow.merge_under_writes(
+                    *from, *to - *from, &mut runs_left, Some((began + left, avoid_blocking))
+                );
+                let elapsed = began.elapsed();
+                budget.charge(elapsed, limit, avoid_blocking && needs_wait);
+                SYNC_BUDGET_STATS[0].fetch_add(1, Ordering::Relaxed);
+                SYNC_BUDGET_STATS[2].fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+                needs_wait
+            });
+        } else {
+            spans.retain(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left, None));
+        }
         return spans;
     }
     spans.retain(|(shadow, from, to)| shadow.stale_under_writes(*from, *to - *from));
@@ -3871,12 +4056,36 @@ fn late_line(frames: f64) {
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
     log_blame(frames);
+    if let Some(limit) = sync_budget() {
+        let [attempts, deferred, micros, fallback] = [0, 1, 2, 3].map(|i| SYNC_BUDGET_STATS[i].swap(0, Ordering::Relaxed));
+        let blocked = crate::shadow::sync_budget_deferrals();
+        tracing::info!(limit_ms = limit.as_millis() as u64, attempts, deferred, blocked,
+            merge_ms = micros as f64 / 1000.0 / frames, fallback_ms = fallback as f64 / 1000.0 / frames, "adaptive sync timing");
+    }
     if late_exact() {
         let [pages, runs, bytes] = crate::shadow::merged_stats().map(|n| n as f64 / frames);
         tracing::info!(
             "title bytes put in under flights' shader writes per frame (VICTORY_LATE_WAIT=2): {pages:.0} pages looked at, \
              {runs:.0} changed runs, {:.2} MB",
             bytes / (1 << 20) as f64
+        );
+    }
+    // (Round 9: where the merge's time goes, and how many ranges the copies
+    // keep pending, `crate::shadow::pending`.)
+    let ([calls, again, most], phase, [ranges, asked, stale]) = crate::shadow::pending_and_merge_stats(frames);
+    if calls > 0.0 || phase.iter().any(|&ms| ms > 0.0) {
+        tracing::info!(
+            "pending shader-write ranges per frame: {calls:.0} declared, {again:.0} of them declared already, at most {most:.0} \
+             pending on one copy; the merge under flights' writes {:.2} ms: {:.2} finding the overlapping ranges, {:.2} the stale \
+             pages ({ranges:.1} joined ranges, {asked:.1} of them asked of the kernel or the guards, {stale:.0} stale pages), \
+             {:.2} waiting for the merge locks, {:.2} comparing and putting in the pages, {:.2} publishing, {:.2} the rest",
+            phase.iter().sum::<f64>(),
+            phase[0],
+            phase[1],
+            phase[2],
+            phase[3],
+            phase[4],
+            phase[5]
         );
     }
 }
@@ -3905,7 +4114,7 @@ pub(crate) use stamps::{timeline_ready, timeline_restart, timeline_stamps};
 
 #[cfg(test)]
 mod late_tests {
-    use super::{continues, join_ranges, touches};
+    use super::{continues, join_one, join_ranges, touches};
 
     /// Copies join only when both ends continue and the whole does not
     /// overlap itself.
@@ -3928,6 +4137,21 @@ mod late_tests {
 
     /// Ranges are found by what they hold, not by where they start, and a
     /// range that only touches another's end does not touch it.
+    #[test]
+    fn incremental_join_matches_full_range_union() {
+        let mut full = Vec::new();
+        let mut incremental = Vec::new();
+        let mut seed = 22u64;
+        for _ in 0..4000 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let start = (seed >> 32) as usize % 100_000;
+            let end = start + (seed as usize % 100);
+            join_ranges(&mut full, [(start, end)]);
+            join_one(&mut incremental, (start, end));
+            assert_eq!(incremental, full);
+        }
+    }
+
     #[test]
     fn ranges_touch_where_they_overlap() {
         let mut ranges = Vec::new();
@@ -4364,7 +4588,11 @@ impl Host {
         let _ = unsafe { self.queue.Signal(&clock.fence, state.0) };
         if let Some((since, worked_then)) = state.1.take() {
             CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
-            CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
+            {
+                let idle = worked().saturating_sub(worked_then);
+                CARD_CLOCK_US[1].fetch_add(idle, Ordering::Relaxed);
+                crate::frametrial::add(crate::frametrial::IDLE_US, idle);
+            }
         }
         drop(state);
         clock.sent.notify_one();
@@ -4692,15 +4920,29 @@ impl Host {
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                    for r in plan.ranges.iter().filter(|r| r.compared) {
+                    let mut ranges = plan.ranges.iter().filter(|r| r.compared).peekable();
+                    let mut bound: Option<&std::sync::Arc<crate::shadow::Shadow>> = None;
+                    while let Some(r) = ranges.next() {
                         let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
                             continue;
                         };
-                        list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        // (What is only looked at keeps its hashes: what
-                        // changed there is the next declared range's to land.)
-                        card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });
+                        if bound.is_none_or(|last| !std::sync::Arc::ptr_eq(last, &r.shadow)) {
+                            list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
+                            list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                            bound = Some(&r.shadow);
+                        }
+                        let mut span = r.span;
+                        // Preserve ordering and result indices, never join
+                        // overlapping pieces or ranges that use different compare modes.
+                        while let Some(next) = ranges.peek() {
+                            if !std::sync::Arc::ptr_eq(&r.shadow, &next.shadow) || r.picked != next.picked
+                                || !join_card_checks(&mut span, r.at, &next.span, next.at) {
+                                break;
+                            }
+                            ranges.next();
+                        }
+                        // The separate landing records still name their original bytes.
+                        card_pass(list, &span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
                     list.Close()?;
@@ -4830,28 +5072,22 @@ impl Host {
             let mut seen = std::collections::HashSet::new();
             for &(plan, behind) in plans {
                 plan.picked_found(differs);
-                let flags: Vec<(usize, u32, bool)> = plan
-                    .ranges
-                    .iter()
-                    .filter(|r| !r.picked)
-                    .flat_map(|r| {
-                        (0..r.span.pieces).map(move |p| {
-                            let flagged = !r.compared || differs.get((r.at + p) as usize).is_none_or(|&d| torn::flagged(d));
-                            let wanted = suspects.map_or(flagged, |s| s.wanted((r.shadow.id(), r.span.first + p), flagged));
-                            (std::sync::Arc::as_ptr(&r.shadow) as usize, r.span.first + p, wanted)
-                        })
+                let flags = plan.ranges.iter().filter(|r| !r.picked).flat_map(|r| {
+                    let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
+                    let id = r.shadow.id();
+                    (0..r.span.pieces).map(move |p| {
+                        let flagged = !r.compared || differs.get((r.at + p) as usize).is_none_or(|&d| torn::flagged(d));
+                        let wanted = suspects.map_or(flagged, |s| s.wanted((id, r.span.first + p), flagged));
+                        (copy, r.span.first + p, wanted)
                     })
-                    .collect();
-                let fetched = flagged_pieces(&flags);
+                });
+                let fetched = flagged_pieces(flags);
                 for r in plan.ranges.iter().filter(|r| !r.picked) {
                     let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
                     if upcheck::on() {
                         upcheck::declared(r.shadow.id(), r.span.from as usize, r.span.to as usize);
                     }
-                    for p in 0..r.span.pieces {
-                        if fetched.binary_search(&(copy, r.span.first + p)).is_err() {
-                            continue;
-                        }
+                    for p in flagged_in_range(&fetched, copy, r.span.first, r.span.pieces) {
                         let (lo, hi) = r.shadow.card_piece(&r.span, p);
                         if lo < hi && !seen.contains(&(copy, lo, hi)) {
                             let key = (r.shadow.id(), r.shadow.span().0 as usize + lo, hi - lo);
@@ -5714,7 +5950,7 @@ impl Host {
         // the planning of steps done on the card and the look at flights.
         let first_heaps = (late && heaps_mark == 0 && heap_sync_first()).then(crate::descriptor::begin_sync_heaps);
         let ahead = Split::begin();
-        SPLIT[11].fetch_add(called.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        split_add(11, called.elapsed().as_nanos() as u64);
         stage.next("submit: steps given to the card");
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
@@ -5827,7 +6063,7 @@ impl Host {
             let Batch { spans, ranges, .. } = &mut batch;
             ranges.clear();
             ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
-            SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
+            split_add(8, split.so_far());
             stage.next("submit: asking the write watch");
             crate::watch::ask_once(&batch.ranges);
             split.part(0);
@@ -7897,7 +8133,7 @@ impl HostList {
         }
         PREPARING[0].fetch_add(us.as_micros() as u64, Ordering::Relaxed);
         PREPARING[1].fetch_add(bytes, Ordering::Relaxed);
-        SPLIT[7].fetch_add(us.as_nanos() as u64, Ordering::Relaxed);
+        split_add(7, us.as_nanos() as u64);
         #[cfg(feature = "diagnostics")]
         {
             add(C::Copies, copies);
@@ -7994,6 +8230,13 @@ fn heap_sync_first() -> bool {
 /// another after a wait for flights.
 static HEAP_SYNC_FIRST: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Adds to part `i` of [`SPLIT`], and to the running totals of the per-frame
+/// split (`crate::frametrial`, round 13).
+fn split_add(i: usize, ns: u64) {
+    SPLIT[i].fetch_add(ns, Ordering::Relaxed);
+    crate::frametrial::split(i, ns);
+}
+
 /// Counts into [`SPLIT`].
 struct Split(std::cell::Cell<std::time::Instant>);
 
@@ -8010,7 +8253,7 @@ impl Split {
     /// What came since the last part was part `i`.
     fn part(&self, i: usize) {
         let now = std::time::Instant::now();
-        SPLIT[i].fetch_add((now - self.0.replace(now)).as_nanos() as u64, Ordering::Relaxed);
+        split_add(i, (now - self.0.replace(now)).as_nanos() as u64);
     }
 }
 
@@ -8535,9 +8778,9 @@ impl Batch {
             Self::update(&shadow, from, to);
         }
         let ns = started.elapsed().as_nanos() as u64;
-        SPLIT[6].fetch_add(ns, Ordering::Relaxed);
-        SPLIT[9].fetch_add(ns, Ordering::Relaxed);
-        SPLIT[10].fetch_add(1, Ordering::Relaxed);
+        split_add(6, ns);
+        split_add(9, ns);
+        split_add(10, 1);
     }
 
     /// Brings `[from, to)` of a copy up to date, timed.
@@ -8625,18 +8868,18 @@ impl Batch {
             crate::watch::ask_ahead(&ranges);
         }
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        crate::shadow::wide_each(spans.len() + due.len(), move |i| {
+        Self::parallel_refreshes(due.len(), spans.len(), move |i| {
             // The textures first: they are the longer pieces.
             let Some(i) = i.checked_sub(due.len()) else {
                 due[i].refresh();
-                return;
+                return false;
             };
             let (shadow, from, to) = &spans[i];
             if many && shadow.nothing_new(*from, *to - *from) {
-                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                return;
+                return true;
             }
             Self::update(shadow, *from, *to);
+            false
         });
         if ahead {
             crate::watch::ask_ahead_done();
@@ -8647,7 +8890,7 @@ impl Batch {
         PREPARING[2].fetch_sub(summed[1], Ordering::Relaxed);
         PREPARING[0].fetch_sub(summed[0], Ordering::Relaxed);
         PREPARING[0].fetch_add(took, Ordering::Relaxed);
-        SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        split_add(6, started.elapsed().as_nanos() as u64);
     }
 
     /// Before the steps of `runs` ([`ahead_of_writes`]); copies and fills
@@ -8689,8 +8932,8 @@ impl Batch {
         let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
         PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
         let ns = started.elapsed().as_nanos() as u64;
-        SPLIT[6].fetch_add(ns, Ordering::Relaxed);
-        SPLIT[9].fetch_add(ns, Ordering::Relaxed);
+        split_add(6, ns);
+        split_add(9, ns);
     }
 
     /// The fills noted are done.
@@ -8716,7 +8959,7 @@ impl Batch {
         }
         let took = started.elapsed();
         PREPARING[0].fetch_add(took.as_micros() as u64, Ordering::Relaxed);
-        SPLIT[7].fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
+        split_add(7, took.as_nanos() as u64);
     }
 
     /// The textures due are brought up to date.
@@ -8744,9 +8987,29 @@ impl Batch {
         let (began, all) = (std::time::Instant::now(), self.refreshes.len());
         let _flush = crate::timeline::span("refreshes of copies");
         self.flush_all();
-        SPLIT[6].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        split_add(6, began.elapsed().as_nanos() as u64);
         FLUSHES[0].fetch_add(1, Ordering::Relaxed);
         FLUSHES[1].fetch_add(all as u64, Ordering::Relaxed);
+    }
+
+    // Keep expensive texture jobs independent. Most checks in large buffer
+    // lists find nothing to copy. Amortize dispatch and counter contention.
+    fn parallel_refreshes(textures: usize, buffers: usize, work: impl Fn(usize) -> bool + Send + Sync + 'static) {
+        static BATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled = *BATCH.get_or_init(|| std::env::var_os("VICTORY_REFRESH_BATCH").is_some_and(|v| v == "1"));
+        let chunk = if enabled && buffers >= 512 { 8 } else { 1 };
+        crate::shadow::wide_each(textures + buffers.div_ceil(chunk), move |job| {
+            let (first, end) = if job < textures {
+                (job, job + 1)
+            } else {
+                let first = textures + (job - textures) * chunk;
+                (first, (first + chunk).min(textures + buffers))
+            };
+            let skipped = (first..end).filter(|&i| work(i)).count();
+            if skipped != 0 {
+                FLUSHES[2].fetch_add(skipped as u64, Ordering::Relaxed);
+            }
+        });
     }
 
     fn flush_all(&mut self) {
@@ -8787,13 +9050,13 @@ impl Batch {
             if light {
                 // A number to a free thread, not a job to each copy.
                 let refreshes = std::mem::take(&mut self.refreshes);
-                crate::shadow::wide_each(refreshes.len(), move |i| {
+                Self::parallel_refreshes(0, refreshes.len(), move |i| {
                     let (shadow, from, to) = &refreshes[i];
                     if refreshes.len() > FEW && shadow.nothing_new(*from, *to - *from) {
-                        FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                        return;
+                        return true;
                     }
                     Self::update(shadow, *from, *to);
+                    false
                 });
             } else {
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
@@ -9295,7 +9558,69 @@ struct Presenter {
 /// line at the top of the picture (`menu.rs`).
 pub(crate) static METER_FPS_TENTHS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+struct PresentTimes {
+    encounter: Option<Vec<u64>>,
+    previous: Option<(std::time::Instant, i32)>,
+    logged: std::time::Instant,
+    intervals: Vec<u64>,
+    /// The work done for each of `intervals` (round 13).
+    split: crate::frametrial::Frames,
+}
+
+impl PresentTimes {
+    // One interval per application present. Keep occluded runs identifiable
+    // and avoid attributing a visibility transition or a failed present to either side.
+    fn record(&mut self, frame: u64, status: i32) {
+        let now = std::time::Instant::now();
+        if let Some((last, prior)) = self.previous {
+            let mut noted = false;
+            if status == prior && status >= 0 {
+                let us = now.duration_since(last).as_micros() as u64;
+                self.intervals.push(us);
+                noted = true;
+                if status == 0 && let Some(active) = &mut self.encounter {
+                    active.push(us);
+                }
+            }
+            // The work done since the last present goes with this interval
+            // (round 13: a row for each interval noted).
+            self.split.present(noted);
+            if (now.duration_since(self.logged).as_secs() >= 1 || prior != status) && !self.intervals.is_empty() {
+                tracing::info!(frame, status = prior, us = ?self.intervals, "rendered present intervals");
+                self.split.line(frame);
+                self.intervals.clear();
+                self.logged = now;
+            }
+        } else {
+            self.split = crate::frametrial::Frames::new();
+        }
+        self.previous = Some((now, status));
+    }
+
+    fn mark(&mut self, frame: u64) -> bool {
+        let Some(mut times) = self.encounter.take() else {
+            self.encounter = Some(Vec::new());
+            tracing::info!(frame, "encounter recording started");
+            return true;
+        };
+        let n = times.len();
+        if n == 0 {
+            tracing::info!(frame, "encounter ended without visible present intervals");
+            return false;
+        }
+        times.sort_unstable();
+        let tail = &times[n - n.div_ceil(100)..];
+        let low = 1e6 * tail.len() as f64 / tail.iter().sum::<u64>().max(1) as f64;
+        let p99 = times[(n * 99).div_ceil(100) - 1] as f64 / 1000.0;
+        let long = n - times.partition_point(|&us| us <= 100_000);
+        tracing::info!(frame, frames = n, p99_ms = p99, low_1pct_fps = low, over_100ms = long,
+            worst_ms = times[n - 1] as f64 / 1000.0, "encounter recording finished");
+        false
+    }
+}
+
 struct Meter {
+    timings: Option<PresentTimes>,
     since: std::time::Instant,
     frames: u32,
     #[cfg(feature = "diagnostics")]
@@ -9310,6 +9635,7 @@ impl Meter {
     fn new() -> Self {
         let now = std::time::Instant::now();
         Meter {
+            timings: std::env::var_os("VICTORY_FRAME_TIMES").filter(|v| v == "1").map(|_| PresentTimes { encounter: None, previous: None, logged: now, intervals: Vec::with_capacity(128), split: crate::frametrial::Frames::new() }),
             since: now,
             frames: 0,
             #[cfg(feature = "diagnostics")]
@@ -9327,6 +9653,7 @@ impl Meter {
 
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
+        crate::frametrial::presented();
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
@@ -10017,6 +10344,15 @@ impl Host {
                 crate::capture::probe(&self.device, list, texture)
             };
             #[cfg(feature = "diagnostics")]
+            let screen_sample = if crate::capture::grid_on() && composed {
+                list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                let sample = crate::capture::grid_record(&self.device, list, &back);
+                list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                sample
+            } else if crate::capture::grid_on() {
+                crate::capture::grid_record(&self.device, list, texture)
+            } else { None };
+            #[cfg(feature = "diagnostics")]
             let watched = if composed {
                 None
             } else {
@@ -10057,6 +10393,8 @@ impl Host {
                 }
             };
             #[cfg(feature = "diagnostics")]
+            if let Some(sample) = screen_sample { crate::capture::grid_sent(frame, flown, sample); }
+            #[cfg(feature = "diagnostics")]
             if let Some(taken) = watched {
                 crate::popwatch::sent(taken, flown, frame);
             }
@@ -10079,12 +10417,15 @@ impl Host {
                 },
             );
             let called = crate::streamline::present_called(&presenting);
-            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            let result = p.swap_chain.Present(0, DXGI_PRESENT(0));
             crate::streamline::present_returned(called);
             crate::streamline::present_ends(presenting);
+            if let Some(timings) = &mut p.meter.timings {
+                timings.record(frame, result.0);
+            }
             showing.next("the frame meter");
             p.panel.frame(p.meter.line_due());
-            p.menu.frame();
+            p.menu.frame(|| p.meter.timings.as_mut().is_some_and(|timings| timings.mark(frame)));
             p.meter.frame(p.hwnd);
             showing.end();
             #[cfg(feature = "diagnostics")]
@@ -11081,7 +11422,7 @@ mod refresh_tests {
                 for c in &carded {
                     if c.shadow.writes_pending() {
                         let mut runs = usize::MAX;
-                        assert!(!c.shadow.merge_under_writes(c.start, c.len, &mut runs), "round {round}");
+                        assert!(!c.shadow.merge_under_writes(c.start, c.len, &mut runs, None), "round {round}");
                     }
                 }
                 let mut ranges = Vec::new();
@@ -11203,7 +11544,7 @@ mod refresh_tests {
             }
             let started = std::time::Instant::now();
             let mut runs = usize::MAX;
-            assert!(!copy.merge_under_writes(big, BIG, &mut runs));
+            assert!(!copy.merge_under_writes(big, BIG, &mut runs, None));
             best = best.min(started.elapsed().as_secs_f64() * 1e3);
             copy.take_dirty();
         }
@@ -11409,6 +11750,31 @@ mod refresh_tests {
 mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at the top of this file
     use super::Batch;
     use std::sync::Arc;
+
+    #[test]
+    fn every_texture_and_buffer_in_a_partial_batch_runs_once() {
+        use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+        let hits = Arc::new((0..520).map(|_| AtomicU8::new(0)).collect::<Vec<_>>());
+        let work = hits.clone();
+        Batch::parallel_refreshes(3, 517, move |i| {
+            work[i].fetch_add(1, Relaxed);
+            i % 3 != 0
+        });
+        assert!(hits.iter().all(|n| n.load(Relaxed) == 1));
+    }
+
+    #[test]
+    fn marked_encounters_exclude_visibility_transitions() {
+        let mut t = super::PresentTimes { encounter: None, previous: None, logged: std::time::Instant::now(), intervals: vec![], split: crate::frametrial::Frames::new() };
+        t.record(1, 0);
+        assert!(t.mark(1));
+        for (frame, status) in [(2, 0), (3, 1), (4, 1), (5, -1), (6, 0), (7, 0)] {
+            t.record(frame, status);
+        }
+        assert_eq!(t.encounter.as_ref().unwrap().len(), 2);
+        assert!(!t.mark(7));
+        assert!(t.encounter.is_none());
+    }
 
     #[test]
     fn a_texture_is_checked_once_per_submission() {

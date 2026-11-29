@@ -128,6 +128,8 @@ struct Journal {
     /// Page ranges asked ahead for a submission's refreshes ([`ask_ahead`])
     /// and the asking that did: `writes` answers for a range inside one
     /// from the journal, without another kernel call.
+    // Sorted by start, with strictly increasing ends. Contained ranges
+    // have been removed; overlapping (but not contained) ranges remain distinct.
     ahead: Vec<(usize, usize)>,
     ahead_asked: u64,
     /// The ahead asking stands for a whole submission ([`ask_once`]): no
@@ -319,6 +321,25 @@ const AHEAD_GAP: usize = (8 << 20) / PAGE;
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
 
+/// Canonicalize a set of successful kernel queries without joining gaps or
+/// adjacent ranges. A range may only be answered from one original query.
+fn index_ahead(ranges: &mut Vec<(usize, usize)>) {
+    ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    let mut greatest = None;
+    ranges.retain(|&(_, end)| {
+        if greatest.is_some_and(|last| last >= end) { return false; }
+        greatest = Some(end);
+        true
+    });
+}
+
+/// Equivalent to `ranges.iter().any(|&(a,b)| a <= first && last <= b)`
+/// for an indexed range set. No coalescing across separate kernel queries.
+fn ahead_contains(ranges: &[(usize, usize)], first: usize, last: usize) -> bool {
+    let past = ranges.partition_point(|&(start, _)| start <= first);
+    past != 0 && ranges[past - 1].1 >= last
+}
+
 /// Asks the kernel about many ranges `(start, end)` at once, before the
 /// [`writes`] of each: ranges close together are one asking, and `writes`
 /// then answers from the journal until [`ask_ahead_done`]. The world's
@@ -326,6 +347,11 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// 456 ms, in run 14). Ranges that are not write-watched, or lie alone, are
 /// left to `writes`.
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
+    // Most flushes are already covered by ask_once. Avoid the redundant
+    // page-bit probes, allocation and sorting for those flushes.
+    if ranges.len() < 2 || journal().kept {
+        return;
+    }
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
         // Not view memory known by its bits: the kernel would refuse the
@@ -360,6 +386,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         i = k;
     }
     note_hot(&written);
+    index_ahead(&mut asked);
     let mut j = journal_mut();
     j.ahead_asked = next_asking();
     j.ahead = asked;
@@ -576,6 +603,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
         }
     }
     note_hot(&written);
+    index_ahead(&mut ahead);
     let mut j = journal_mut();
     // A number of its own, and the one this asking stands under: between
     // the two parts another thread may have asked about a range of the
@@ -652,18 +680,53 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
     ask_run(b, asked, written);
 }
 
-/// What [`writes`] would say of `[start, end)` from the journal alone, if
-/// the range lies in one asked ahead ([`ask_ahead`], [`ask_once`]): the
-/// pages written since tracking began and the asking that last found each
-/// written, with the number of the asking that stands (as [`writes`] gives
-/// it). `None` if the kernel would have to be asked.
-pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+/// Restrict the queried pages to those actually covered by the reference.
+fn reference_bounds(base: usize, copied: &[u64], first: usize, last: usize) -> (usize, usize) {
+    (first.max(base), last.min(base.saturating_add(copied.len())))
+}
+
+/// The precise predicate used when the adaptive budget has run out. Test
+/// never-taken pages and newer journal entries directly, without allocating
+/// a vector of every historical write or scanning it after the first hit.
+fn stale_in_journal(j: &Journal, first: usize, last: usize, base: usize, copied: &[u64]) -> bool {
+    let (first, last) = reference_bounds(base, copied, first, last);
+    first < last && (copied[first - base..last - base].contains(&0)
+        || j.written.range(first..last).any(|(&page, &write)| write > copied[page - base]))
+}
+
+/// Same stale page list, in ascending order, with one pass over the reference
+/// and only the journal entries that fall in this copy. No dense temporary
+/// vector of historical writes is materialized.
+fn stale_list_in_journal(j: &Journal, first: usize, last: usize, base: usize, copied: &[u64]) -> Vec<usize> {
+    let (first, last) = reference_bounds(base, copied, first, last);
+    if first >= last { return Vec::new(); }
+    let reference = &copied[first - base..last - base];
+    let mut out: Vec<usize> = reference.iter().enumerate().filter_map(|(i, &at)| (at == 0).then_some(first + i)).collect();
+    let zeros = out.len();
+    out.extend(j.written.range(first..last).filter_map(|(&page, &write)| {
+        let at = copied[page - base];
+        (at != 0 && write > at).then_some(page)
+    }));
+    if zeros != 0 && zeros != out.len() { out.sort_unstable(); }
+    out
+}
+
+/// From the journal alone, whether a stale page exists in the range. None
+/// means the caller must still use the conservative synchronization path.
+pub(crate) fn asked_stale(start: usize, end: usize, base: usize, copied: &[u64]) -> Option<bool> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
-    j.ahead
-        .iter()
-        .any(|&(a, b)| a <= first && last <= b)
-        .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
+    ahead_contains(&j.ahead, first, last).then(|| stale_in_journal(&j, first, last, base, copied))
+}
+
+/// For soft views, `writes(..., true)` can use the ahead journal immediately;
+/// answer it directly in that case. Other mappings must still go through
+/// `writes` so materialization and guarding cannot be bypassed.
+pub(crate) fn asked_stale_pages(start: usize, end: usize, base: usize, copied: &[u64]) -> Option<(u64, Vec<usize>)> {
+    soft()?;
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let j = journal();
+    ahead_contains(&j.ahead, first, last).then(|| (j.ahead_asked, stale_list_in_journal(&j, first, last, base, copied)))
 }
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages
@@ -681,7 +744,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let of = |j: &Journal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
     // Asked ahead with the submission's other ranges: the journal has it.
-    let ahead = |j: &Journal| j.ahead.iter().any(|&(a, b)| a <= first && last <= b).then(|| (j.ahead_asked, of(j)));
+    let ahead = |j: &Journal| ahead_contains(&j.ahead, first, last).then(|| (j.ahead_asked, of(j)));
     if let Some(known) = ahead(&journal()) {
         return Some(known);
     }
@@ -765,7 +828,7 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
     let j = journal();
-    if !known && !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+    if !known && !ahead_contains(&j.ahead, first, last) {
         return false;
     }
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
@@ -3242,6 +3305,38 @@ pub(crate) mod test_books {
 #[cfg(test)]
 mod parts_tests {
     use super::*;
+
+    #[test]
+    fn journal_stale_fast_paths_agree_with_dense_reference() {
+        let mut j = Journal { written: BTreeMap::new(), parts: Default::default(), ahead: Vec::new(), ahead_asked: 0, kept: false };
+        let base = 100;
+        let mut seed = 42u64;
+        let mut next = || { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1); (seed >> 32) as usize };
+        for page in 90..1200 { if next() % 5 == 0 { j.written.insert(page, (next() % 100) as u64); } }
+        let copied: Vec<u64> = (0..1000).map(|_| (next() % 100) as u64).collect();
+        for _ in 0..4000 {
+            let first = 70 + next() % 1100; let last = first + next() % 150;
+            let want: Vec<_> = (first..last).filter(|&page| page >= base && page - base < copied.len())
+                .filter(|&page| copied[page - base] == 0 || j.written.get(&page).is_some_and(|&write| write > copied[page - base])).collect();
+            assert_eq!(stale_in_journal(&j, first, last, base, &copied), !want.is_empty());
+            assert_eq!(stale_list_in_journal(&j, first, last, base, &copied), want);
+        }
+    }
+
+    #[test]
+    fn indexed_ahead_matches_single_query_containment() {
+        let original = vec![(20, 35), (0, 4), (2, 8), (2, 6), (10, 12), (12, 15), (30, 31), (35, 42), (42, 49)];
+        let mut indexed = original.clone();
+        index_ahead(&mut indexed);
+        for first in 0..52 {
+            for last in first..54 {
+                assert_eq!(ahead_contains(&indexed, first, last), original.iter().any(|&(a,b)| a <= first && last <= b), "{first}..{last}");
+            }
+        }
+        assert!(!ahead_contains(&indexed, 10, 15));
+        assert!(!ahead_contains(&indexed, 0, 8));
+        assert!(!ahead_contains(&[], 0, 1));
+    }
 
     #[test]
     fn the_parts_of_a_page_written_since_it_was_taken() {

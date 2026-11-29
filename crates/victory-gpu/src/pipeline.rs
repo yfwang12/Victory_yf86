@@ -573,8 +573,10 @@ fn hand_out(
     out: *mut This,
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline state");
+    // The one queued from the book before the title created this one, if
+    // it is the very same (`prewarm`).
     #[cfg(windows)]
-    let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
+    let host = prewarm::adopt(Arc::new(make::Pending::new(shaders.clone(), graphics)));
     #[cfg(windows)]
     known::note(host.key(), &shaders, host.graphics.as_deref());
     #[cfg(windows)]
@@ -769,7 +771,13 @@ pub mod known;
 #[cfg(windows)]
 mod library;
 #[cfg(windows)]
+mod entry;
+#[cfg(windows)]
 mod make;
+#[cfg(windows)]
+mod order;
+#[cfg(windows)]
+mod prewarm;
 
 /// Lets the pipeline library's mapped file go from memory when no pipeline
 /// has loaded for a while (`library::trim`); called by the host's sweep.
@@ -916,4 +924,19 @@ mod tests {
             );
         }
     }
+}
+
+/// At the host device's start, before any pipeline (round 12): the static
+/// samplers of earlier runs made again in their order (`host`,
+/// `VICTORY_STATIC_SAMPLER_REPLAY=1`).
+#[cfg(windows)]
+pub(crate) fn replay_static_samplers(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) {
+    host::replay_static_samplers(device);
+}
+
+/// Once a frame, at its present (round 11 statistics of the world's entry,
+/// `entry`): the frame and the draws run on the host so far.
+#[cfg(windows)]
+pub(crate) fn world_frame(frame: u64, drawn: u64) {
+    entry::frame(frame, drawn);
 }
