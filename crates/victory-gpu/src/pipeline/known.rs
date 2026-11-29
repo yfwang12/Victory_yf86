@@ -200,10 +200,17 @@ pub fn keys(dir: &Path) -> Vec<String> {
 /// What a driver's cached pipelines depend on besides the title's: the
 /// translator with its settings, and the driver.
 pub fn fingerprint() -> String {
+    // Opening the device selects wave and descriptor limits for translation.
+    let host = crate::host::host();
     let mut h = blake3::Hasher::new();
     h.update(&crate::shader_cache::translation());
-    if let Some(host) = crate::host::host() {
+    if let Some(host) = host {
         h.update(&host.driver().to_le_bytes());
+        if let Some(ids) = host.adapter_ids() {
+            for id in ids {
+                h.update(&id.to_le_bytes());
+            }
+        }
     }
     h.finalize().to_hex()[..16].to_owned()
 }
@@ -212,6 +219,10 @@ pub fn fingerprint() -> String {
 /// not used: what is made here is the driver's to keep).
 pub fn use_translations(dir: PathBuf) {
     crate::shader_cache::use_shader_cache(dir);
+}
+
+pub fn prepare_before_title() {
+    super::prewarm::before_title();
 }
 
 /// Makes the host pipelines of those of `which` (numbers in the file) and

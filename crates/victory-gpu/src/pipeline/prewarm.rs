@@ -114,6 +114,8 @@ pub(super) fn adopt(p: Arc<Pending>) -> Arc<Pending> {
 }
 
 /// Starts the prewarming on a thread of its own, once.
+static BOOK_FINISHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn begin() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
@@ -128,11 +130,43 @@ fn begin() {
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             }
             run();
+            BOOK_FINISHED.store(true, Ordering::Release);
         });
         if let Err(e) = spawned {
             tracing::warn!(error = %e, "no pipeline prewarming");
+            BOOK_FINISHED.store(true, Ordering::Release);
         }
     });
+}
+
+/// Retain the actual host PSOs in this process for the title to adopt.
+/// Without a first-use book, the title starts collecting entries immediately.
+pub(super) fn before_title() {
+    let Some(seconds) = std::env::var("VICTORY_STARTUP_PSO_SECONDS").ok()
+        .and_then(|s| s.parse::<u64>().ok()).filter(|v| *v > 0) else { return };
+    if !on() || !super::library::folder().is_some_and(|d|
+        ["early-pipelines.txt", "known-pipelines.bin", "known-shaders.bin"].iter()
+            .all(|f| d.join(f).is_file())) { return }
+    if crate::host::host().is_none() { return }
+    let started = std::time::Instant::now();
+    let budget = std::time::Duration::from_secs(seconds.min(600));
+    println!("Preparing previously used pipelines for this session...");
+    let mut report = started;
+    begin();
+    while started.elapsed() < budget {
+        if BOOK_FINISHED.load(Ordering::Acquire) && make::waiting() == 0 { break }
+        if report.elapsed().as_secs() >= 10 {
+            let queued = COUNTS[QUEUED].load(Ordering::Relaxed);
+            let remaining = make::waiting();
+            println!("Pipelines processed: {} of {queued} ({remaining} pending)", queued.saturating_sub(remaining));
+            report = std::time::Instant::now();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    tracing::info!(elapsed_ms = started.elapsed().as_millis() as u64,
+        book_finished = BOOK_FINISHED.load(Ordering::Acquire),
+        queued = COUNTS[QUEUED].load(Ordering::Relaxed), remaining = make::waiting(),
+        "in-process pipeline preparation before title entry");
 }
 
 /// Queues the early list's pipelines from the book, in the list's order.
