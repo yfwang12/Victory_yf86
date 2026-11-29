@@ -53,14 +53,19 @@ pub fn init(default_level: &str) {
                 .with_ansi(false)
                 .with_writer(std::sync::Mutex::new(file))
         });
+    // Play already records a per-run file. Avoid writing every event twice
+    // when the player requests file-only logging, but keep stderr if the
+    // file could not be opened.
+    let console = file.is_none()
+        || !std::env::var_os("VICTORY_LOG_CONSOLE").is_some_and(|v| v == "0");
     let _ = tracing_subscriber::registry()
         .with(CAP)
         .with(filter)
-        .with(
+        .with(console.then(|| {
             tracing_subscriber::fmt::layer()
                 .with_target(true)
-                .with_writer(std::io::stderr),
-        )
+                .with_writer(std::io::stderr)
+        }))
         .with(file)
         .try_init();
 }
