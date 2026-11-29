@@ -1177,7 +1177,9 @@ fn host_texture_left_out() {
 /// which order (no host heap needed, so it is tested without one).
 #[derive(Default)]
 pub(crate) struct TextureQueue {
-    slots: std::collections::BTreeMap<u32, Waiting>,
+    // Each pass scans every live slot while recorders share the queue lock.
+    // Keep entries contiguous. Due::ordered applies the write order after the lock is released.
+    slots: indexmap::IndexMap<u32, Waiting>,
     writes: u64,
     /// Slots held back because the card had no room for the host copy
     /// they need ([`TextureQueue::hold`]), each with the write it was
@@ -1202,7 +1204,7 @@ impl TextureQueue {
 
     /// Slot `index` leaves the queue; whether it was there.
     fn take_out(&mut self, index: u32) -> bool {
-        let was = self.slots.remove(&index).is_some();
+        let was = self.slots.swap_remove(&index).is_some();
         if was {
             self.marks.set(index, 0);
         }
@@ -1323,6 +1325,7 @@ impl Due {
         // By the number of the write, counted over the run.
         again.sort_unstable_by(|a, b| b.2.cmp(&a.2));
         fresh.sort_unstable_by(|a, b| b.2.cmp(&a.2));
+        again.truncate(max);
         let mut order: Vec<(u32, u64)> = again.iter().map(|&(_, index, write, _)| (index, write)).collect();
         let mut known: Vec<Option<Checked>> = again.iter().map(|a| a.3).collect();
         let (mut new, mut old) = (0, fresh.len());
@@ -2383,13 +2386,12 @@ impl HostHeap {
     /// look): for the card accounting line
     /// (`crate::resource::card_accounting`).
     pub(crate) fn texture_slots_all_due(&self, frame: u64) -> Vec<(u32, bool)> {
-        let textures = self.queue(super::queue_site::OTHER);
-        textures
-            .slots
-            .iter()
+        let mut slots: Vec<_> = self.queue(super::queue_site::OTHER).slots.iter()
             .filter(|(_, w)| w.due <= frame)
             .map(|(&index, w)| (index, w.mapped > 0 || w.checked.2 != 0))
-            .collect()
+            .collect();
+        slots.sort_unstable_by_key(|&(index, _)| index);
+        slots
     }
 
     /// The texture view of title slot `index` (as handed out with `write`)
@@ -6209,6 +6211,18 @@ mod tests {
         q.written(98, 14, 16, false);
         assert!(!q.due(15, 100).iter().any(|d| d.0 == 98));
         assert!(q.due(16, 100).iter().any(|d| d.0 == 98));
+    }
+
+    #[test]
+    fn texture_queue_removal_does_not_change_write_priority() {
+        let mut q = TextureQueue::default();
+        for index in [30, 10, 40, 20] {
+            q.written(index, 1, 1, false);
+        }
+        q.remove(10);
+        q.written(10, 2, 2, false);
+        let order: Vec<_> = q.due(2, 4).into_iter().map(|(index, _)| index).collect();
+        assert_eq!(order, [10, 30, 20, 40]);
     }
 
     /// A slot uploaded whole that waits for a look again is counted apart:
