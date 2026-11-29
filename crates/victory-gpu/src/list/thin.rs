@@ -39,6 +39,8 @@ use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
 /// Words after which a stream is handed to the translating threads.
 const CHUNK: usize = 1024;
+/// Threads more to translate lists while trial THIN_MORE is on (round 13).
+const THIN_MORE: usize = 4;
 
 /// Whether list calls are only written down (`VICTORY_THIN=1`; needs the line
 /// of submissions, which it turns on).
@@ -245,7 +247,9 @@ impl Recording {
             let began = std::time::Instant::now();
             let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
             STATS[0].fetch_add(calls, Relaxed);
-            STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+            let took = began.elapsed().as_micros() as u64;
+            STATS[1].fetch_add(took, Relaxed);
+            crate::frametrial::add(crate::frametrial::THIN_US, took);
             let mut inner = held(&self.inner);
             inner.kept.push(chunk);
             if closed {
@@ -301,18 +305,45 @@ fn back_list(kind: u32) -> This {
 
 fn start() {
     let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
-    for i in 0..threads {
+    // Round 13, trial THIN_MORE (`crate::frametrial`): this many threads
+    // more, which take work only while the trial is on.
+    let extra = if crate::frametrial::named("THIN_MORE") { THIN_MORE } else { 0 };
+    for i in 0..threads + extra {
         let worker = move || {
             crate::cores::keep_many_on_fast_cores("victory-list");
             crate::queue::no_drain_here();
             loop {
                 let recording = {
                     let mut ready = held(&READY);
+                    // Woken from the queue's wait: the work is taken first,
+                    // whatever the trial is now (no wake-up is lost).
+                    let mut woken = false;
                     loop {
-                        match ready.pop_front() {
-                            Some(r) => break r,
-                            None => ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner()),
+                        if i >= threads && !woken && !crate::frametrial::wanted("THIN_MORE") {
+                            // Off: not in the queue's way at all (not waiting
+                            // on it, so no wake-up goes to this thread).
+                            drop(ready);
+                            std::thread::sleep(std::time::Duration::from_millis(4));
+                            ready = held(&READY);
+                            continue;
                         }
+                        if let Some(r) = ready.pop_front() {
+                            break r;
+                        }
+                        if woken {
+                            // Nothing there after all: the trial is looked
+                            // at again before the next wait.
+                            woken = false;
+                            continue;
+                        }
+                        woken = i >= threads;
+                        ready = if woken {
+                            // A thread more waits a little at a time, to see
+                            // the trial go off.
+                            WORK.wait_timeout(ready, std::time::Duration::from_millis(4)).unwrap_or_else(|e| e.into_inner()).0
+                        } else {
+                            WORK.wait(ready).unwrap_or_else(|e| e.into_inner())
+                        };
                     }
                 };
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
@@ -324,7 +355,7 @@ fn start() {
             tracing::warn!(error = %e, "a thread less to translate lists");
         }
     }
-    tracing::info!(threads, "list calls are written down and translated by threads of ours (VICTORY_THIN=1)");
+    tracing::info!(threads, extra, "list calls are written down and translated by threads of ours (VICTORY_THIN=1)");
 }
 
 /// The recordings of submitted lists, in order (one that was not begun is left
