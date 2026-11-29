@@ -80,6 +80,7 @@ const SETTINGS: &[(&str, &str)] = &[
 /// restart from the menu inherits the last run's).
 const KEPT: &[&str] = &[
     "VICTORY_CONFIG",
+    "VICTORY_PROFILE_DIR",
     "VICTORY_GAME_DIR",
     "VICTORY_CACHE_DIR",
     "VICTORY_DATA_DIR",
@@ -123,6 +124,9 @@ pub(crate) struct Play {
 
 /// `%LOCALAPPDATA%\victory`.
 fn home() -> Result<PathBuf> {
+    if let Some(dir) = std::env::var_os("VICTORY_PROFILE_DIR").filter(|p| !p.is_empty()) {
+        return Ok(PathBuf::from(dir));
+    }
     let base = std::env::var_os("LOCALAPPDATA").context("no %LOCALAPPDATA% to keep settings and logs in")?;
     Ok(PathBuf::from(base).join("victory"))
 }

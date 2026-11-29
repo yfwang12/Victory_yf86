@@ -157,7 +157,14 @@ pub fn run(
         HostPolicy::default()
     });
     let wanted = |dll: &str| title_dll(&resolver.host, dll);
-    let title_dir = exe.parent().unwrap_or(Path::new("."));
+    let exe_dir = exe.parent().unwrap_or(Path::new("."));
+    // A separately stored executable can use the configured package for G: and title DLLs.
+    // A complete package beside the executable always takes precedence.
+    let title_dir = if exe_dir.join("MicrosoftGame.config").is_file() {
+        exe_dir
+    } else {
+        cfg.game_dir.as_deref().filter(|dir| dir.join("MicrosoftGame.config").is_file()).unwrap_or(exe_dir)
+    };
     // A missing manifest leaves id 0 and no storage quota.
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
