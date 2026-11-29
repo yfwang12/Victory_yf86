@@ -1,0 +1,8 @@
+{
+  "frames": 51105,
+  "average_fps": 20.7,
+  "low_1pct_fps": 4.07,
+  "p99_ms": 167.29,
+  "worst_ms": 3217.05,
+  "over_100ms": 5321
+}

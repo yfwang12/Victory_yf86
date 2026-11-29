@@ -1,0 +1,152 @@
+[
+  {
+    "run": "drive-base",
+    "binary": "victory-stable10.exe",
+    "route_seconds": 155,
+    "world_utc": "2026-11-29T08:47:31.599368",
+    "from_32_seconds": {
+      "n": 2643,
+      "avg": 21.53,
+      "low": 14.01,
+      "p99": 65.1,
+      "worst": 83.7,
+      "over100": 0,
+      "over250": 0,
+      "cpu": 38.3,
+      "draws": 7900,
+      "dropped": 338
+    },
+    "from_100_seconds": {
+      "n": 1225,
+      "avg": 22.2,
+      "low": 13.53,
+      "p99": 66.9,
+      "worst": 83.7,
+      "over100": 0,
+      "over250": 0,
+      "cpu": 35.2,
+      "draws": 5063,
+      "dropped": 338
+    }
+  },
+  {
+    "run": "queue-fast",
+    "binary": "victory-queue.exe",
+    "route_seconds": 155,
+    "world_utc": "2026-11-29T09:25:08.275348",
+    "from_32_seconds": {
+      "n": 2593,
+      "avg": 21.1,
+      "low": 12.65,
+      "p99": 71.6,
+      "worst": 119.3,
+      "over100": 1,
+      "over250": 0,
+      "cpu": 38.15,
+      "draws": 7726,
+      "dropped": 340
+    },
+    "from_100_seconds": {
+      "n": 1184,
+      "avg": 21.85,
+      "low": 13.79,
+      "p99": 67.5,
+      "worst": 80.3,
+      "over100": 0,
+      "over250": 0,
+      "cpu": 35.7,
+      "draws": 4945,
+      "dropped": 340
+    }
+  },
+  {
+    "run": "soak",
+    "binary": "queue-diag.exe",
+    "route_seconds": 2280,
+    "world_utc": "2026-11-29T09:28:43.726343",
+    "from_32_seconds": {
+      "n": 56057,
+      "avg": 24.94,
+      "low": 7.95,
+      "p99": 86.6,
+      "worst": 870.9,
+      "over100": 413,
+      "over250": 6,
+      "cpu": 31.5,
+      "draws": 7401,
+      "dropped": 315
+    },
+    "from_100_seconds": {
+      "n": 54715,
+      "avg": 25.11,
+      "low": 7.93,
+      "p99": 86.7,
+      "worst": 870.9,
+      "over100": 405,
+      "over250": 6,
+      "cpu": 31.45,
+      "draws": 7370,
+      "dropped": 307
+    }
+  },
+  {
+    "run": "mission-visual",
+    "binary": "light-diag.exe",
+    "route_seconds": 145,
+    "world_utc": "2026-11-29T10:08:01.041738",
+    "from_32_seconds": {
+      "n": 3377,
+      "avg": 29.79,
+      "low": 7.42,
+      "p99": 116.0,
+      "worst": 207.0,
+      "over100": 55,
+      "over250": 0,
+      "cpu": 27.3,
+      "draws": 1894,
+      "dropped": 136
+    },
+    "from_100_seconds": {
+      "n": 1019,
+      "avg": 22.6,
+      "low": 6.88,
+      "p99": 134.2,
+      "worst": 169.5,
+      "over100": 37,
+      "over250": 0,
+      "cpu": 31.8,
+      "draws": 4130,
+      "dropped": 122
+    }
+  },
+  {
+    "run": "road-manual",
+    "binary": "light-diag.exe",
+    "route_seconds": 900,
+    "world_utc": "2026-11-29T10:11:26.893847",
+    "from_32_seconds": {
+      "n": 1420,
+      "avg": 16.76,
+      "low": 5.77,
+      "p99": 161.1,
+      "worst": 237.8,
+      "over100": 64,
+      "over250": 0,
+      "cpu": 41.05,
+      "draws": 10212,
+      "dropped": 346
+    },
+    "from_100_seconds": {
+      "n": 281,
+      "avg": 16.03,
+      "low": 5.9,
+      "p99": 166.7,
+      "worst": 172.9,
+      "over100": 13,
+      "over250": 0,
+      "cpu": 42.9,
+      "draws": 9666,
+      "dropped": 311
+    }
+  }
+]
