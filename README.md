@@ -1,39 +1,41 @@
 # Victory_yf86
 
-**面向 Ryzen 9 9950X 和 GeForce RTX 5090 的 VIctory 4K 实测分支。** 重点是进入游戏后的帧时间：在同一存档复测资源刷新、纹理队列和管线等待，并用长会话检查移动、剧情对白和画面。基于 [whiteh4cker-tr/VIctory_sm86](https://github.com/whiteh4cker-tr/VIctory_sm86/tree/bb467471340b29952df0e0e424809327c987d5aa)。上游提供 D3D12 兼容层、DLSS、帧生成、F1 菜单与 DualSense 支持。
+English · [简体中文](README.zh-CN.md)
 
-## 4K 实测
+Victory_yf86 is a Windows fork of VIctory focused on frame pacing during gameplay. It includes a 4K preset tested on a Ryzen 9 9950X and GeForce RTX 5090, changes to the texture queue and pipeline cache, and frame-time measurements from short save-point runs and a 38-minute session. The D3D12 compatibility layer, DLSS, frame generation, F1 menu and DualSense support come from [VIctory_sm86 and its upstream projects](https://github.com/whiteh4cker-tr/VIctory_sm86/tree/bb467471340b29952df0e0e424809327c987d5aa).
 
-Windows 11 · Ryzen 9 9950X · RTX 5090 · NVIDIA 621.24 · Series X 配置 · 3840 × 2160 输出 · DLSS Quality · 60 FPS 上限 · 帧生成关闭。下表记录应用提交的帧间隔。P99 越低越好，1% low 越高越好。
+## 4K benchmarks
 
-| 测试场景 | 版本或配置 | 平均 FPS | 1% low | P99 帧时间 | 长帧 |
+**Test system:** Windows 11, Ryzen 9 9950X, GeForce RTX 5090, NVIDIA driver 621.24. All runs below used the Series X profile, 3840 × 2160 output, DLSS Quality, a 60 FPS cap and frame generation off. FPS and frame times come from the application's present intervals.
+
+| Scene | Build or preset | Average FPS | 1% low FPS | P99 frame time | Frames over 100 ms |
 |---|---|---:|---:|---:|---:|
-| 海岸读档后，约 37 秒 | Quality60，两次 | 33.81 / 36.37 | 4.02 / 4.40 | 62.34 / 55.30 ms | 7 / 8 帧 >100 ms |
-| 同一海岸存档，约 36 秒 | 80% 纹理预算、批量刷新、32 ms 管线等待，两次 | **40.08 / 40.32** | **18.88 / 19.60** | **42.09 / 42.66 ms** | **0 / 0 帧 >100 ms** |
-| 进世界后 120 秒 | Stable7 参考轮 | 34.24 | 7.30 | 91.8 ms | 31 帧 >100 ms |
-| 进世界后 120 秒 | Stable8M，五轮范围 | 35.09–44.41 | 9.88–13.09 | 62.5–79.8 ms | 3–13 帧 >100 ms |
-| 38 分钟全屏长测中的 3D 片段 | 纹理队列诊断版，30,993 帧 | 21.93 | 7.29 | 101.2 ms | 314 帧 >100 ms¹ |
+| Coast after loading, ~37 s | Quality60, two runs | 33.81 / 36.37 | 4.02 / 4.40 | 62.34 / 55.30 ms | 7 / 8 |
+| Same coastal save, ~36 s | 80% texture budget, batched refresh, 32 ms pipeline wait, two runs | **40.08 / 40.32** | **18.88 / 19.60** | **42.09 / 42.66 ms** | **0 / 0** |
+| First 120 s in the world | Stable7 reference | 34.24 | 7.30 | 91.8 ms | 31 |
+| First 120 s in the world | Stable8M, range across five runs | 35.09–44.41 | 9.88–13.09 | 62.5–79.8 ms | 3–13 |
+| 3D gameplay during a 38-minute fullscreen session | Texture queue diagnostic build, 30,993 frames | 21.93 | 7.29 | 101.2 ms | 314 |
 
-¹ 长测按下文的 3D 筛选口径统计；其中 3 帧超过 250 ms，最慢一帧为 711.6 ms。海岸两次复测同时调整了三项参数。Stable8M 五轮进世界前的等待时间相差较大（39.6–170.8 秒），不能从最高帧率单独推算预热收益。
+The coastal preset changed three settings together. In the five Stable8M runs, time before world entry varied from 39.6 to 170.8 seconds, giving pipeline compilation different head starts. The long-session row covers 1,413 seconds of 3D gameplay after filtering menus and loading. Three frames exceeded 250 ms and the longest took 711.6 ms.
 
-[海岸全部 11 次采样](benchmarks/shore.json) · [预热五轮逐项对照](benchmarks/world-entry.md) · [长测与纹理队列原始统计口径](benchmarks/README.md)
+[All 11 coastal runs](benchmarks/shore.json) · [Five world-entry runs](benchmarks/world-entry.md) · [Long-session filtering and queue measurements (中文)](benchmarks/README.md)
 
-## 这个分支改了什么
+## What this fork changes
 
-| 阶段 | 工作内容 | 验证 |
+| Stage | Implementation | Verification |
 |---|---|---|
-| 4K 配置与 Stable2–6 | 比较纹理预算、同步等待和资源刷新；缩小 CPU 写入与 GPU 回读需要比较的范围，复用音频解码缓冲，记录异常帧的上下文 | 同一海岸存档复测；保留 64 KiB 缓冲配置 |
-| Stable7 | 为待处理写入范围建立索引，把 CPU 提交、资源刷新和读回耗时拆开记录 | 已采集实机场景和 120 秒参考样本 |
-| Stable8 / 8M | 按首次使用顺序预建主机渲染管线，统计已完成、在途和首次绘制时仍在等待的数量 | 预热轮每次排入 4,112 条；五轮包含顺序采集、开、关、关、开 |
-| Stable9 | 记录并重放静态采样器创建顺序，已重放的集合使用独立管线缓存 | RTX 5090 独立探针验证采样行为；游戏内画质及帧率收益待验证，默认关闭 |
-| Stable10 | 加入逐帧 CPU 工作分解，以及每 8 秒轮换的列表翻译、刷新并行度、工作线程等待实验 | Windows release 构建及定向测试通过；默认游玩配置不启用轮换 |
-| 纹理队列与光照实验 | 连续存储等待中的纹理槽位，移出队列锁后排序；间接光点阵可从 160 × 90 切到 80 × 46 | 队列相关的 48 项测试通过；光照实验默认关闭 |
+| 4K presets and Stable2–6 | Compared texture budgets, synchronization waits and resource refresh settings. Narrowed the ranges checked for CPU writes and GPU readback, reused audio decode buffers and logged slow-frame context. | Repeated runs from the same coastal save. Kept the 64 KiB buffer setting. |
+| Stable7 | Indexed pending write ranges and recorded CPU submission, resource refresh and readback time separately. | Captured gameplay timings and a 120-second reference run. |
+| Stable8 / 8M | Prebuilt host pipelines in first-use order and counted which were ready or still pending at first draw. | Each prewarm run queued 4,112 pipelines. The five runs recorded first-use order, then tested prewarm on, off, off and on. |
+| Stable9 | Recorded and replayed static sampler creation order, with a separate pipeline cache for replayed sets. | A standalone RTX 5090 probe verified sampling behavior. Replay is off by default pending in-game image and performance checks. |
+| Stable10 | Added per-frame CPU timings and eight-second trials for command-list translation, refresh parallelism and worker wait time. | Windows release build and targeted tests passed. Trials are opt-in. |
+| Texture queue and lighting | Stored pending texture slots contiguously and moved sorting outside the queue lock. Added an optional 80 × 46 indirect-light sampling grid alongside the default 160 × 90 grid. | All 48 targeted queue tests passed. The smaller lighting grid is off by default. |
 
-同路线采集的 **23 个五秒窗口**中，纹理队列锁的累计等待中位数从 **55 降至 30 ms**，峰值从 **605 降至 67 ms**。短路线平均帧率为 21.53 → 21.10 FPS。这个改动的实测收益集中在锁竞争。[逐项结果与筛选方法](benchmarks/README.md)
+On the same short route, each build recorded **23 five-second windows**. Median cumulative queue-lock wait per window fell from **55 to 30 ms**, and the maximum fell from **605 to 67 ms**. Average frame rate was 21.53 FPS on the baseline and 21.10 FPS on the candidate. [Benchmark data](benchmarks/late-runs.json)
 
-## 环境与构建
+## Requirements and build
 
-Windows x64、支持 AVX2 的 CPU、支持 Shader Model 6.6 和 mesh shaders 的 D3D12 GPU、SSD。安装 Rust（版本由仓库固定）及 Visual Studio 的「使用 C++ 的桌面开发」和 Windows SDK。4K DLSS 配置需要 RTX 显卡与 NVIDIA Streamline。自行准备合法取得的 Xbox Series v1.0.2.1 标题文件及 SDK。[Streamline 版本](https://github.com/NVIDIA-RTX/Streamline/releases) · [上游 DLSS 配置](docs/dlss.md)
+Use 64-bit Windows, an AVX2-capable CPU, a Direct3D 12 GPU with Shader Model 6.6 and mesh shader support, and an SSD. Install Rust and the Visual Studio **Desktop development with C++** workload with the Windows SDK. The repository pins the Rust toolchain. Supply your own lawfully obtained Xbox Series v1.0.2.1 title files. The DLSS preset also requires an RTX GPU and NVIDIA Streamline. [Streamline releases](https://github.com/NVIDIA-RTX/Streamline/releases) · [DLSS setup](docs/dlss.md)
 
 ```powershell
 git clone https://github.com/yfwang12/Victory_yf86.git
@@ -42,23 +44,23 @@ cargo build --release --locked -p victory
 cargo test --release --locked -p victory-gpu --lib descriptor::host::tests::
 ```
 
-## 运行 4K 配置
+## Run the 4K preset
 
-把下面两处示例路径换成本机标题文件和 Streamline 的 `bin\x64` 目录。首次可在命令末尾加 `-CheckOnly` 检查路径。
+Replace the example paths with the title executable and the Streamline SDK's `bin\x64` directory. Add `-CheckOnly` to verify both paths before launching.
 
 ```powershell
 .\scripts\play-yf86.ps1 -Title 'E:\Games\MyTitle\game_scarlett_master.exe' -Streamline 'E:\SDK\Streamline\bin\x64'
 ```
 
-脚本启用 4K 输出、DLSS Quality、80% 纹理预算和 32 ms 管线等待。默认将配置、日志、缓存和存档放在 `%LOCALAPPDATA%\Victory_yf86` 下。启动前会备份该目录中已有的标题存档。可用 `-State` 指定独立测试目录。
+The launcher selects 4K output, DLSS Quality, an 80% texture budget and a 32 ms pipeline wait. It keeps settings, logs, caches and saves under `%LOCALAPPDATA%\Victory_yf86` and backs up existing title saves there before launch. Use `-State` to select a separate test directory.
 
-## 当前进度 · 2026-11-29
+## Gameplay status · November 29, 2026
 
-38 分钟全屏长测已完成。另一次旧存档剧情测试中，中文字幕连续推进，录到了声音。高速移动时的白屏、局部色块和对白中断仍需在同一路段复测，持续 30 FPS 仍是目标。[后期各轮记录](benchmarks/late-runs.json)
+The 38-minute fullscreen test reached the street section. In a separate story test using an older save, consecutive Chinese subtitles advanced and the capture contained audio. White flashes, local color artifacts and dialogue interruptions during fast movement still need repeat runs on the same route. Sustained 30 FPS remains a target for this build. [Session data](benchmarks/late-runs.json)
 
 ## Contributors
 
-本分支基于 [whiteh4cker-tr/VIctory_sm86](https://github.com/whiteh4cker-tr/VIctory_sm86)。以下保留 sm86 的[原文署名](https://github.com/whiteh4cker-tr/VIctory_sm86/blob/cbd01d5dfd4090d62e2522f3eadb4ee75ade54c9/README.md#credits)及各自的贡献说明。[查看 sm86 提交贡献者](https://github.com/whiteh4cker-tr/VIctory_sm86/graphs/contributors)
+This fork builds on [whiteh4cker-tr/VIctory_sm86](https://github.com/whiteh4cker-tr/VIctory_sm86). The credits below are reproduced from its README. [Original credits](https://github.com/whiteh4cker-tr/VIctory_sm86/blob/cbd01d5dfd4090d62e2522f3eadb4ee75ade54c9/README.md#credits) · [sm86 commit contributors](https://github.com/whiteh4cker-tr/VIctory_sm86/graphs/contributors)
 
 > A tree of other people's work with more on top; the history is kept, and commits taken from elsewhere name the
 > commit and its author.
@@ -87,6 +89,6 @@ cargo test --release --locked -p victory-gpu --lib descriptor::host::tests::
 > - NVIDIA Streamline, DLSS and Reflex are NVIDIA's; they are loaded at run time from a folder you supply.
 > - Much of this fork's code was written with [Claude Code](https://claude.com/claude-code).
 
-## 来源与许可
+## License
 
-本分支从 `VIctory_sm86@bb46747` 开始；原作者、贡献者及各项移植工作的署名保存在[上游 README](README.upstream.md#credits)。代码沿用 GPL-3.0-or-later，格式常量表的例外见[资源说明](docs/asset-policy.md)。[许可证](LICENSE)
+Based on `VIctory_sm86@bb46747`. Code is licensed under GPL-3.0-or-later. The asset policy documents the exception for the format constant table. [License](LICENSE) · [Asset policy](docs/asset-policy.md) · [Upstream README](README.upstream.md)
