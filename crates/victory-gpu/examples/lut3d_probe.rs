@@ -20,6 +20,14 @@
 //!   root signatures with static samplers (the card's table holds 2,032 distinct
 //!   ones: the 2,032nd removes the device with DXGI_ERROR_DRIVER_INTERNAL_ERROR).
 //! - `BG_COMMIT=1`: the driver's background recompiles finished first.
+//! - `REPLAY66=1` (round 11): before anything else (before `SHIFT`'s), a root
+//!   signature with the composite's three samplers exactly as the probe's own,
+//!   made and kept: the order a run would replay at its start so that the
+//!   card's table holds them in the same places in every process. Whether a
+//!   pipeline stored in one process then samples right when loaded in
+//!   another that made other samplers after the replay (`SHIFT`, `SWAP66`).
+//! - The last line, `VERDICT`, says whether the samples follow the linear
+//!   filter or are table entries (nearest), for runs side by side.
 //!
 //! Found with it (2026-11-26, 4070 SUPER): every case filters, except a pipeline
 //! loaded from a library in a process that made other static samplers first
@@ -150,6 +158,51 @@ fn main() -> windows::core::Result<()> {
         let device = device.expect("an NVIDIA adapter");
         let fill = compile(s!("fill"));
         let probe = compile(s!("probe"));
+        // REPLAY66=1: the composite's three samplers first of all (kept), as a run
+        // would replay the static samplers it knows in a fixed order at its start.
+        let _replayed: Option<ID3D12RootSignature> = if std::env::var_os("REPLAY66").is_some() {
+            let mk = |reg: u32, filter: D3D12_FILTER| D3D12_STATIC_SAMPLER_DESC {
+                Filter: filter,
+                AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                MaxAnisotropy: 1,
+                ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+                BorderColor: D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK,
+                MaxLOD: 12.0,
+                ShaderRegister: reg,
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                ..Default::default()
+            };
+            let ss = [
+                mk(0, D3D12_FILTER_MIN_MAG_MIP_POINT),
+                mk(1, D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT),
+                mk(2, D3D12_FILTER_MIN_MAG_MIP_LINEAR),
+            ];
+            let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+                Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+                Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                    Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                        NumStaticSamplers: 3,
+                        pStaticSamplers: ss.as_ptr(),
+                        Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+                            | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+                        ..Default::default()
+                    },
+                },
+            };
+            let mut blob: Option<ID3DBlob> = None;
+            D3D12SerializeVersionedRootSignature(&desc, &mut blob, None)?;
+            let blob = blob.unwrap();
+            let bytes = std::slice::from_raw_parts(
+                blob.GetBufferPointer().cast::<u8>(),
+                blob.GetBufferSize(),
+            );
+            println!("the composite's samplers replayed first");
+            Some(device.CreateRootSignature(0, bytes)?)
+        } else {
+            None
+        };
         // SHIFT=<n>: n root signatures with static point samplers of their own made (and
         // kept) before the probe's, so its sampler lands elsewhere in the card's table.
         let mut shifted: Vec<ID3D12RootSignature> = Vec::new();
@@ -692,6 +745,12 @@ fn main() -> windows::core::Result<()> {
         let mut data = std::ptr::null_mut();
         back.Map(0, None, Some(&mut data))?;
         let v = std::slice::from_raw_parts(data.cast::<[f32; 4]>(), 64);
+        let (mut off_linear, mut off_nearest) = (0f32, 0f32);
+        for (i, t) in v.iter().enumerate() {
+            let u = (i as f32 + 0.5) / 64.0 * (3.0 / 33.0) + 10.0 / 33.0;
+            off_linear += (t[0] - (u * 33.0 - 0.5) / 32.0).abs();
+            off_nearest += (t[0] - (u * 33.0).floor() / 32.0).abs();
+        }
         for (i, t) in v.iter().enumerate() {
             let u = (i as f32 + 0.5) / 64.0 * (3.0 / 33.0) + 10.0 / 33.0;
             let linear = (u * 33.0 - 0.5) / 32.0;
@@ -706,6 +765,12 @@ fn main() -> windows::core::Result<()> {
                 nearest
             );
         }
+        println!(
+            "VERDICT {} (mean distance from the linear filter {:.5}, from the nearest entry {:.5})",
+            if off_linear < off_nearest { "linear" } else { "nearest: table entries, the banding" },
+            off_linear / 64.0,
+            off_nearest / 64.0
+        );
     }
     Ok(())
 }
