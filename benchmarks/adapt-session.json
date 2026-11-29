@@ -1,0 +1,86 @@
+{
+  "date": "2026-11-29",
+  "hardware": {
+    "cpu": "AMD Ryzen 9 9950X",
+    "gpu": "NVIDIA GeForce RTX 5090"
+  },
+  "adapt_settings": {
+    "fps_cap": 60,
+    "console": "Series X",
+    "output": "3840x2160",
+    "dlss": "Quality",
+    "frame_generation": false
+  },
+  "method": "Application present intervals with status=0 after the first world frame. Positive intervals only. The first 60 s and final 5 min cuts use batch end timestamps (about one second per batch). Average FPS = count / sampled seconds. The 1% low uses the mean interval of the slowest ceil(N / 100) frames. P99 uses nearest rank. Includes any in-world menus or transitions. Sessions followed independent routes.",
+  "adapt_binary_sha256": "fd7991323fca4945eeed27675da94061a6f39365418daae646fe50eccadf89a1",
+  "adapt": {
+    "log": "play-20261129-112148-25640.log",
+    "sha256": "70d8f884c8b0e079d992ea4df03778c1968b7e047dccab50e162c02d49b7dd4f",
+    "world_entry_utc": "2026-11-29T19:27:49.467707+08:00",
+    "world_entry_frame": 1615,
+    "last_sample_utc": "2026-11-29T19:47:25.287171+08:00",
+    "world_to_last_sample_seconds": 1175.819,
+    "world_session": {
+      "intervals": 30973,
+      "sample_seconds": 1173.746,
+      "average_fps": 26.39,
+      "low_1pct_fps": 8.73,
+      "p99_ms": 92.397,
+      "over_50ms": 7033,
+      "over_100ms": 167
+    },
+    "after_first_60s": {
+      "intervals": 29455,
+      "sample_seconds": 1114.762,
+      "average_fps": 26.42,
+      "low_1pct_fps": 8.66,
+      "p99_ms": 92.75,
+      "over_50ms": 6725,
+      "over_100ms": 165
+    },
+    "final_5min": {
+      "intervals": 7536,
+      "sample_seconds": 300.864,
+      "average_fps": 25.05,
+      "low_1pct_fps": 6.23,
+      "p99_ms": 112.025,
+      "over_50ms": 2912,
+      "over_100ms": 150
+    }
+  },
+  "stable8m": {
+    "log": "play-20261129-073322-27776.log",
+    "sha256": "f3723dbf55c5d4edb32fd8bc4477e76f5e175fb9b091b1a8a4f36a9d68fa4614",
+    "world_entry_utc": "2026-11-29T15:34:06.164263+08:00",
+    "world_entry_frame": 1565,
+    "last_sample_utc": "2026-11-29T16:14:39.064098+08:00",
+    "world_to_last_sample_seconds": 2432.9,
+    "world_session": {
+      "intervals": 49572,
+      "sample_seconds": 2432.645,
+      "average_fps": 20.38,
+      "low_1pct_fps": 4.17,
+      "p99_ms": 168.165,
+      "over_50ms": 14519,
+      "over_100ms": 5314
+    },
+    "after_first_60s": {
+      "intervals": 47255,
+      "sample_seconds": 2373.077,
+      "average_fps": 19.91,
+      "low_1pct_fps": 4.12,
+      "p99_ms": 169.237,
+      "over_50ms": 14439,
+      "over_100ms": 5307
+    },
+    "final_5min": {
+      "intervals": 7988,
+      "sample_seconds": 300.793,
+      "average_fps": 26.56,
+      "low_1pct_fps": 2.49,
+      "p99_ms": 213.613,
+      "over_50ms": 1541,
+      "over_100ms": 880
+    }
+  }
+}
