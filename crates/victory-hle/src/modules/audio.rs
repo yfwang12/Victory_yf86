@@ -326,6 +326,8 @@ const INPUT_INVALID: u32 = 4;
 struct Voice {
     decoder: Option<xma::Decoder>,
     pcm: VecDeque<i16>,
+    /// Reused output for one decoded frame or overlap tail.
+    scratch: Vec<i16>,
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
@@ -425,6 +427,7 @@ impl Xma {
         *slot = Some(Voice {
             decoder: None,
             pcm: VecDeque::new(),
+            scratch: Vec::new(),
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             trace: Trace {
@@ -493,21 +496,39 @@ impl Xma {
     }
 
     /// Fills every enabled context's output as far as it has room.
-    fn pump(&self) {
+    fn pump(&self, nonblocking: bool) -> u64 {
         let start = Instant::now();
         let mut active = 0;
+        let mut deferred = 0;
         for index in 0..self.voices.len() as u32 {
-            if let (Some(context), Some(voice)) =
-                (self.context(index), &mut *lock(&self.voices[index as usize]))
-            {
+            let Some(context) = self.context(index) else {
+                continue;
+            };
+            let voice = &self.voices[index as usize];
+            let mut slot = if nonblocking {
+                match voice.try_lock() {
+                    Ok(guard) => guard,
+                    Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        // This voice's control call will release it; the next
+                        // pass visits it again. Keep the other voices moving.
+                        deferred += 1;
+                        continue;
+                    }
+                }
+            } else {
+                lock(voice)
+            };
+            if let Some(voice) = &mut *slot {
                 pump(context, voice);
                 active += 1;
             }
         }
         let took = start.elapsed();
         if took.as_millis() >= 4 {
-            tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
+            tracing::debug!(active, deferred, ms = took.as_millis(), "slow XMA decoding pass");
         }
+        deferred
     }
 }
 
@@ -577,9 +598,9 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         if valid & (1 << (1 - current)) == 0 {
             // Out of input: the overlap tail, then nothing.
             if let Some(decoder) = &mut voice.decoder {
-                let mut tail = Vec::new();
-                decoder.flush(&mut tail);
-                voice.pcm.extend(tail);
+                voice.scratch.clear();
+                decoder.flush(&mut voice.scratch);
+                voice.pcm.extend(&voice.scratch);
             }
             voice.ended = true;
             voice.trace.ended_ms = Some(voice.trace.since.elapsed().as_millis());
@@ -612,9 +633,10 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
         xma::Decoder::new(channels, RATES[context.field(1, 27, 2) as usize])
     });
-    let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
+    voice.scratch.clear();
+    let pcm = &mut voice.scratch;
     voice.trace.frames += 1;
-    if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
+    if let Err(e) = decoder.decode(&frame.data, frame.bits, pcm) {
         voice.trace.bad_frames += 1;
         if voice.trace.bad_frames <= 2 {
             tracing::debug!(
@@ -691,8 +713,38 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("victory XMA decoder".into())
                 .spawn(|| {
+                    let timed = std::env::var_os("VICTORY_AUDIO_TIMES").is_some_and(|v| v == "1");
+                    let responsive = std::env::var_os("VICTORY_AUDIO_RESPONSIVE").is_some_and(|v| v == "1");
+                    #[cfg(windows)]
+                    if responsive {
+                        use windows_sys::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                        };
+                        // SAFETY: adjust only this decoder's own thread.
+                        let raised = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) } != 0;
+                        tracing::info!(raised, "XMA decoder scheduling priority");
+                    }
+                    let mut previous = Instant::now();
+                    let mut report = previous;
+                    let (mut passes, mut slow, mut max_gap, mut max_pump, mut deferred) = (0u64, 0u64, 0u64, 0u64, 0u64);
                     loop {
-                        xma().pump();
+                        let started = Instant::now();
+                        let gap = started.duration_since(previous).as_micros() as u64;
+                        previous = started;
+                        deferred += xma().pump(responsive);
+                        if timed {
+                            let took = started.elapsed().as_micros() as u64;
+                            passes += 1;
+                            slow += u64::from(gap >= 10_000);
+                            max_gap = max_gap.max(gap);
+                            max_pump = max_pump.max(took);
+                            if report.elapsed().as_secs() >= 5 {
+                                tracing::info!(passes, slow, deferred, max_gap_us = max_gap, max_pump_us = max_pump,
+                                    "XMA audio pump timing");
+                                report = Instant::now();
+                                (passes, slow, max_gap, max_pump, deferred) = (0, 0, 0, 0, 0);
+                            }
+                        }
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
                         std::thread::park_timeout(std::time::Duration::from_millis(2));
                     }
@@ -1084,7 +1136,7 @@ mod tests {
         // so that one that never ends fails this test instead of hanging it.
         let (done, passed) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            xma().pump();
+            xma().pump(false);
             let _ = done.send(());
         });
         let five = std::time::Duration::from_secs(5);
@@ -1165,7 +1217,7 @@ mod tests {
         // so that one that never ends fails this test instead of hanging it.
         let (done, passed) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            xma().pump();
+            xma().pump(false);
             let _ = done.send(());
         });
         let five = std::time::Duration::from_secs(5);
@@ -1239,7 +1291,7 @@ mod tests {
             );
         };
         submit(ENABLE_XMA, &[1]);
-        xma().pump();
+        xma().pump(false);
         // Full: all four blocks written (silence), the write block wrapped
         // onto the read block, and the ring no longer writable.
         assert_eq!(context.field(0, 27, 5), 0);
@@ -1252,7 +1304,7 @@ mod tests {
         // ring keeps room (the decoding thread may fill it too).
         for _ in 0..20 {
             submit(ADVANCE_XMA_READ, &[1, 4]);
-            xma().pump();
+            xma().pump(false);
             if context.field(2, 31, 1) == 1 && context.field(1, 31, 1) == 1 {
                 break;
             }
@@ -1308,6 +1360,7 @@ mod tests {
         let mut voice = Voice {
             decoder: None,
             pcm: VecDeque::new(),
+            scratch: Vec::new(),
             skip: 0,
             ended: false,
             trace: Trace {

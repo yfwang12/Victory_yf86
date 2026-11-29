@@ -11,7 +11,8 @@
 use std::alloc::Layout;
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use opus_pure::OpusDecoder;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -132,11 +133,50 @@ pub struct Connection {
 
 struct State {
     streams: Vec<Option<OpusDecoder>>,
+    /// The connection processes commands under one lock. Reuse the PCM
+    /// scratch between packets instead of allocating it on the audio thread.
+    pcm: Vec<f32>,
+    timing: DecodeTiming,
     /// Results not yet dequeued, per stream.
     queued: Vec<u32>,
     results: VecDeque<ApuResult>,
     commands: u32,
     dequeued: u32,
+}
+
+struct DecodeTiming {
+    since: Instant,
+    packets: u64,
+    slow: u64,
+    wait_us: u128,
+    max_wait_us: u128,
+    decode_us: u128,
+    max_decode_us: u128,
+}
+
+impl DecodeTiming {
+    fn new() -> Self {
+        Self { since: Instant::now(), packets: 0, slow: 0, wait_us: 0,
+            max_wait_us: 0, decode_us: 0, max_decode_us: 0 }
+    }
+
+    fn note(&mut self, wait: Duration, decode: Duration) -> Option<Self> {
+        self.packets += 1;
+        let wait = wait.as_micros();
+        let decode = decode.as_micros();
+        self.wait_us += wait;
+        self.decode_us += decode;
+        self.max_wait_us = self.max_wait_us.max(wait);
+        self.max_decode_us = self.max_decode_us.max(decode);
+        self.slow += u64::from(wait + decode >= 10_000);
+        (self.since.elapsed() >= Duration::from_secs(5))
+            .then(|| std::mem::replace(self, Self::new()))
+    }
+}
+
+fn audio_timing() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AUDIO_TIMES").is_some_and(|v| v == "1"))
 }
 
 fn lock(c: &Connection) -> std::sync::MutexGuard<'_, State> {
@@ -206,6 +246,8 @@ pub extern "system" fn XApuConnect(
         per_stream: input.commands_per_stream,
         state: Mutex::new(State {
             streams: (0..streams).map(|_| None).collect(),
+            pcm: vec![0.0; MAX_FRAMES * 2],
+            timing: DecodeTiming::new(),
             queued: vec![0; streams],
             results: VecDeque::new(),
             commands: 0,
@@ -248,7 +290,11 @@ pub extern "system" fn XApuEnqueueCommand(
     }
     // SAFETY: a connection from `XApuConnect`; every command starts with an id.
     let (connection, id) = unsafe { (&*handle, command.read_unaligned()) };
+    let timed = id.kind == PROCESS && audio_timing();
+    let started = Instant::now();
     let mut state = lock(connection);
+    let waited = started.elapsed();
+    let mut timing = None;
     let stream = id.stream as usize;
     if stream >= state.streams.len() {
         return INVALID_STREAM;
@@ -269,7 +315,8 @@ pub extern "system" fn XApuEnqueueCommand(
         input_length: 0,
         input: std::ptr::null(),
     };
-    let decoder = &mut state.streams[stream];
+    let State { streams, pcm, .. } = &mut *state;
+    let decoder = &mut streams[stream];
     match id.kind {
         ACTIVATE => {
             // SAFETY: an activate command is this struct.
@@ -299,9 +346,13 @@ pub extern "system" fn XApuEnqueueCommand(
         PROCESS => {
             // SAFETY: a process command is this struct.
             let command = unsafe { command.cast::<Process>().read_unaligned() };
+            let decode_started = Instant::now();
             match decoder {
-                Some(d) => process(d, connection.options, &command, &mut result),
+                Some(d) => process(d, pcm, connection.options, &command, &mut result),
                 None => result.error = INVALID_STREAM,
+            }
+            if timed {
+                timing = state.timing.note(waited, decode_started.elapsed());
             }
         }
         _ => return INVALID_COMMAND,
@@ -317,12 +368,21 @@ pub extern "system" fn XApuEnqueueCommand(
         // SAFETY: our event.
         unsafe { SetEvent(connection.event) };
     }
+    drop(state);
+    if let Some(t) = timing {
+        tracing::info!(
+            packets = t.packets, slow = t.slow,
+            total_wait_us = t.wait_us as u64, max_wait_us = t.max_wait_us as u64,
+            total_decode_us = t.decode_us as u64, max_decode_us = t.max_decode_us as u64,
+            "Opus audio command timing"
+        );
+    }
     S_OK
 }
 
 /// Decodes one packet into the command's output buffer, keeping the frames
 /// from `first_frame` on, at most `frame_count` of them.
-fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &mut ApuResult) {
+fn process(decoder: &mut OpusDecoder, scratch: &mut [f32], options: u32, command: &Process, result: &mut ApuResult) {
     let channels = decoder.channels();
     let (input, input_length) = (command.input, command.input_length);
     let (output, output_length) = (command.output, command.output_length);
@@ -335,8 +395,9 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
     }
     // SAFETY: the title's packet in its connection memory.
     let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
-    let mut pcm = vec![0f32; MAX_FRAMES * channels];
-    let decoded = match decoder.decode(packet, MAX_FRAMES, &mut pcm) {
+    let pcm = &mut scratch[..MAX_FRAMES * channels];
+    pcm.fill(0.0);
+    let decoded = match decoder.decode(packet, MAX_FRAMES, pcm) {
         Ok(n) => n,
         Err(_) => {
             result.error = BAD_PACKET;
