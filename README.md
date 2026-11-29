@@ -4,6 +4,42 @@ English · [简体中文](README.zh-CN.md)
 
 Victory_yf86 is a Windows fork of VIctory focused on frame pacing during gameplay. It includes a 4K preset tested on a Ryzen 9 9950X and GeForce RTX 5090, changes to the texture queue and pipeline cache, and frame-time measurements from short save-point runs and a 38-minute session. The D3D12 compatibility layer, DLSS, frame generation, F1 menu and DualSense support come from [VIctory_sm86 and its upstream projects](https://github.com/whiteh4cker-tr/VIctory_sm86/tree/bb467471340b29952df0e0e424809327c987d5aa).
 
+## Story progress and scene performance · November 29, 2026
+
+**The latest named checkpoint we verified is 垂钓 (“Fishing”).** Both the manual save and the autosave carry that label. The manual save loads on a waterfront terrace. In a recorded replay the character moved past the house and reached a residential street on foot, with the HUD and minimap visible. Completing the fishing mission or a later named mission has not been verified on this fork.
+
+### From the Prologue to the waterfront
+
+These samples are from the 9950X / RTX 5090 at **4K output, DLSS Quality, frame generation off**. The rows come from separate saves and diagnostic runs. We matched saved frame captures to visible application-present intervals to isolate each scene. The story and on-foot captures used the optional compact lighting grid. The swim used the texture-queue diagnostic build.
+
+| Save or route | What happened on screen | Sample | Average FPS | 1% low FPS |
+|---|---|---:|---:|---:|
+| 序幕 (“Prologue”) replay · outdoor dialogue | The character stands by the water. Several Chinese subtitle lines advance as the speakers change. The audio capture contains sound during the exchange. | 18.0 s | **25.89** | 6.88 |
+| Same replay · Lucia's indoor conversation | After the transition, the camera cuts between Lucia and the other speaker. The conversation and close-ups continue. | 62.2 s | **36.42** | 10.51 |
+| Same replay · fishing boat | After the bridge sequence, two men appear on a small boat. The camera alternates between the speakers and the open water. | 29.6 s | **26.07** | 7.40 |
+| 垂钓 (“Fishing”) save · terrace to residential street | The character starts at the waterfront house, passes its side wall and reaches the road on foot. This route still feels uneven when the view opens onto the street. | 95.5 s | **16.86** | 5.76 |
+| Same replay · roadside view | The white-shirted character is at the edge of the road with houses, trees and parked vehicles in view. This is the last 15 seconds of the row above. | 15.2 s | **16.76** | 5.67 |
+| Waterfront long session · swimming near the pier | The character swims in open water near the pilings, with the shoreline and docks visible as the camera turns. | 108.6 s | **24.65** | 6.64 |
+
+**Across the 38-minute session**, 23 min 33 s qualified as 3D gameplay: **21.93 FPS average, 7.29 FPS 1% low**. Sampled frames showed localized red blocks in dark areas. The player-reported full-screen whiteout during fast movement was not reproduced conclusively on that route. The **40.08 / 40.32 FPS** figures below belong to two short coastal-save runs.
+
+### Combat, landing and driving
+
+| Scenario | Result | What the measurement covers |
+|---|---|---|
+| Rescue the teammate after leaving the boat | The player identified this shootout as a repeatable trouble spot. An early combat log recorded **15.7 FPS** in one interval, with **28.7 ms per frame** spent on resource copies. | The combat log has no matching objective marker for that interval. The shore benchmark ends before the firefight. A rescue-only average is still open. |
+| Aircraft approach and landing · Stable64 | **34.19 FPS** before landing (520 frames, ~15 s), falling to **16.69 FPS** during landing (624 frames, ~37 s). The 1% low fell from **11.13 to 3.90 FPS**. | The player identified the landing during the run. P99 rose from 61.11 to 100.91 ms. At the two sampled points, pending pipeline count was zero and CPU preparation rose from 20.7 to 46.1 ms per frame. |
+| Driving or fast traversal | An earlier drive fell to **about 7 FPS** with intermittent audio. The player also reported white flashes or missing dialogue during fast movement. | The later on-foot roadside sample above verifies street rendering. A sustained high-speed driving average and a night-driving result still need separate runs. |
+
+**Latest local adaptation test (19:02–19:12, UTC+8).** On the same 92-second input route, the median FPS reported by the renderer across five-second log windows was 20.7 for Stable8M (11 windows), 18.9 for the first adaptation (11), and 24.1 for the next candidate (12). All three runs recorded zero visible present samples. These are local development measurements; on-screen FPS and 1% lows for the candidates are still unverified.
+
+<details>
+<summary>Frame ranges used for the scene table</summary>
+
+The three story rows use `mission-visual` frames 1581–2046, 2170–4433 and 5270–6045. The on-foot route and its roadside subset use `road-manual` frames 1748–3358 and 3105–3358. The swimming segment uses `soak` frames 55304–57980. Sample duration is the sum of recorded visible intervals in each range. The 1% low converts the mean of the slowest 1% of those intervals to FPS. [Whole-run counters](benchmarks/late-runs.json) · [Long-session filtering](benchmarks/README.md)
+
+</details>
+
 ## 4K benchmarks
 
 **Test system:** Windows 11, Ryzen 9 9950X, GeForce RTX 5090, NVIDIA driver 621.24. All runs below used the Series X profile, 3840 × 2160 output, DLSS Quality, a 60 FPS cap and frame generation off. FPS and frame times come from the application's present intervals.
@@ -53,10 +89,6 @@ Replace the example paths with the title executable and the Streamline SDK's `bi
 ```
 
 The launcher selects 4K output, DLSS Quality, an 80% texture budget and a 32 ms pipeline wait. It keeps settings, logs, caches and saves under `%LOCALAPPDATA%\Victory_yf86` and backs up existing title saves there before launch. Use `-State` to select a separate test directory.
-
-## Gameplay status · November 29, 2026
-
-The 38-minute fullscreen test reached the street section. In a separate story test using an older save, consecutive Chinese subtitles advanced and the capture contained audio. White flashes, local color artifacts and dialogue interruptions during fast movement still need repeat runs on the same route. Sustained 30 FPS remains a target for this build. [Session data](benchmarks/late-runs.json)
 
 ## Contributors
 
