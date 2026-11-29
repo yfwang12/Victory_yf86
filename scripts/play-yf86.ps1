@@ -4,6 +4,8 @@ param(
     [string] $Runtime = (Join-Path $PSScriptRoot '..\target\release\victory.exe'),
     [string] $State = (Join-Path $env:LOCALAPPDATA 'Victory_yf86'),
     [string] $Streamline = $env:VICTORY_STREAMLINE_DIR,
+    [switch] $WarmUsed,
+    [ValidateRange(1, 32)] [int] $WarmJobs = 4,
     [switch] $CheckOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -38,5 +40,8 @@ $settings = @(
 )
 $launch = @('play', $titleFile.FullName, '--res', '4k', '--dlss', 'quality', '--fps', '60', '--no-framegen-ready')
 foreach ($setting in $settings) { $launch += @('--set', $setting) }
+if ($WarmUsed) {
+    $launch += @('--set', "VICTORY_PREWARM_USED_JOBS=$WarmJobs")
+}
 & $program @launch
 exit $LASTEXITCODE
