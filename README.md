@@ -4,6 +4,19 @@ English · [简体中文](README.zh-CN.md)
 
 Victory_yf86 is a Windows fork of VIctory focused on frame pacing during gameplay. It includes a 4K preset tested on a Ryzen 9 9950X and GeForce RTX 5090, changes to the texture queue and pipeline cache, and frame-time measurements from short save-point runs and a 38-minute session. The D3D12 compatibility layer, DLSS, frame generation, F1 menu and DualSense support come from [VIctory_sm86 and its upstream projects](https://github.com/whiteh4cker-tr/VIctory_sm86/tree/bb467471340b29952df0e0e424809327c987d5aa).
 
+## Adapt gameplay test · November 29, 2026
+
+The player reported that **SM86 Adapt was playable on the Ryzen 9 9950X and RTX 5090**. At 4K output with DLSS Quality, frame generation off and a 60 FPS cap, the session averaged **26.39 FPS** from world entry at 19:27:49 to the last logged present at 19:47:25 (UTC+8). The log then records the window closing and the title suspending.
+
+| Measurement window | Average FPS | 1% low FPS | P99 frame time |
+|---|---:|---:|---:|
+| Adapt · full in-world session (19 min 36 s, 30,973 sampled intervals) | **26.39** | **8.73** | 92.40 ms |
+| Adapt · after the first 60 s | 26.42 | 8.66 | 92.75 ms |
+| Adapt · final 5 min | 25.05 | 6.23 | 112.03 ms |
+| Earlier Stable8M session · after the first 60 s | 19.91 | 4.12 | 169.24 ms |
+
+Frame pacing still deteriorated late in the Adapt run. Of its 167 intervals above 100 ms, **150 occurred in the final five minutes**. The two sessions used different routes and durations. FPS is calculated from successful application presents, and the in-world window includes any later menus or transitions. [Session data](benchmarks/adapt-session.json) · [Calculation script](benchmarks/summarize-world-session.py)
+
 ## Story progress and scene performance · November 29, 2026
 
 **The latest named checkpoint we verified is 垂钓 (“Fishing”).** Both the manual save and the autosave carry that label. The manual save loads on a waterfront terrace. In a recorded replay the character moved past the house and reached a residential street on foot, with the HUD and minimap visible. Completing the fishing mission or a later named mission has not been verified on this fork.
@@ -31,7 +44,7 @@ These samples are from the 9950X / RTX 5090 at **4K output, DLSS Quality, frame 
 | Aircraft approach and landing · Stable64 | **34.19 FPS** before landing (520 frames, ~15 s), falling to **16.69 FPS** during landing (624 frames, ~37 s). The 1% low fell from **11.13 to 3.90 FPS**. | The player identified the landing during the run. P99 rose from 61.11 to 100.91 ms. At the two sampled points, pending pipeline count was zero and CPU preparation rose from 20.7 to 46.1 ms per frame. |
 | Driving or fast traversal | An earlier drive fell to **about 7 FPS** with intermittent audio. The player also reported white flashes or missing dialogue during fast movement. | The later on-foot roadside sample above verifies street rendering. A sustained high-speed driving average and a night-driving result still need separate runs. |
 
-**Latest local adaptation test (19:02–19:12, UTC+8).** On the same 92-second input route, the median FPS reported by the renderer across five-second log windows was 20.7 for Stable8M (11 windows), 18.9 for the first adaptation (11), and 24.1 for the next candidate (12). All three runs recorded zero visible present samples. These are local development measurements; on-screen FPS and 1% lows for the candidates are still unverified.
+**Earlier local adaptation test (19:02–19:12, UTC+8).** On the same 92-second input route, the median FPS reported by the renderer across five-second log windows was 20.7 for Stable8M (11 windows), 18.9 for the first adaptation (11), and 24.1 for the next candidate (12). All three runs recorded zero visible present samples. These are local development measurements; the later foreground Adapt session above provides visible frame intervals.
 
 <details>
 <summary>Frame ranges used for the scene table</summary>
@@ -89,6 +102,14 @@ Replace the example paths with the title executable and the Streamline SDK's `bi
 ```
 
 The launcher selects 4K output, DLSS Quality, an 80% texture budget and a 32 ms pipeline wait. It keeps settings, logs, caches and saves under `%LOCALAPPDATA%\Victory_yf86` and backs up existing title saves there before launch. Use `-State` to select a separate test directory.
+
+### Reuse an existing Stable64V8M installation
+
+After building the release binary, pass the existing runtime directory (containing `Frametime\Stable64V8M`, `Streamline` and `Saves`) to the Adapt launcher. It imports the saved menu settings, seeds the pipeline cache, backs up the saves and writes session logs to `SM86-Adapt-Quality\profile\logs`. This is the launcher configuration used for the session above. Add `-Check` to print the resolved paths before playing.
+
+```powershell
+.\SM86-Adapt-Quality\Start-SM86-Adapt.cmd -RuntimeDir "E:\sm86-5090" -GameExe "E:\Games\MyTitle\game_scarlett_master.exe"
+```
 
 ## Contributors
 
