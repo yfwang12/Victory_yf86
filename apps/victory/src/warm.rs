@@ -1,7 +1,7 @@
 //! `victory warm`: host pipelines made ahead of a run (`known_pipelines`), in
 //! processes of their own: a compiler that crashes or hangs costs one pipeline.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -34,8 +34,9 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let began = Instant::now();
     victory_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
     let fingerprint = known::fingerprint();
-    let done_file = dir.join("warm-done.txt");
-    let bad_file = dir.join("warm-bad.txt");
+    std::fs::create_dir_all(&dir)?;
+    let done_file = dir.join(format!("warm-ready-{fingerprint}.txt"));
+    let bad_file = dir.join(format!("warm-unavailable-{fingerprint}.txt"));
     let keys = known::keys(&dir);
     let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
     let mut done: HashSet<&str> = HashSet::new();
@@ -49,15 +50,17 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let bad = std::fs::read_to_string(&bad_file).unwrap_or_default();
     let bad: HashSet<&str> = bad.lines().filter_map(|l| l.split(' ').next()).collect();
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
-    let early: HashSet<&str> = early.lines().collect();
-    // Those earlier runs drew with first, the others in no order (by key).
+    let mut order = HashMap::new();
+    for (rank, key) in early.lines().enumerate() {
+        order.entry(key).or_insert(rank);
+    }
     let mut all: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
-            (again || !done.contains(key)) && !bad.contains(key) && (!used || early.contains(key))
+            (again || (!done.contains(key) && !bad.contains(key))) && (!used || order.contains_key(key))
         })
         .collect();
-    all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    all.sort_by_key(|&n| (order.get(keys[n].as_str()).copied().unwrap_or(usize::MAX), &keys[n]));
     all.truncate(limit.unwrap_or(usize::MAX));
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
@@ -70,6 +73,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     );
     let chunks: Vec<&[usize]> = all.chunks(AT_ONCE).collect();
     let next = AtomicUsize::new(0);
+    let incomplete = AtomicBool::new(false);
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
@@ -81,7 +85,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                 while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let mut rest = chunk;
                     while !rest.is_empty() {
-                        let (made, ended) = child(rest, |n, ms, there| {
+                        let attempt = child(rest, |n, ms, there| {
                             if ms >= SLOW_MS {
                                 let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
                             }
@@ -93,14 +97,29 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                                 println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
                             }
                             drop(state);
-                            let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
+                            let recorded = if there {
+                                writeln!(lock(&done_out), "{fingerprint} {}", keys[n])
+                            } else {
+                                writeln!(lock(&bad_out), "{} no-host-pipeline", keys[n])
+                            };
+                            if recorded.is_err() { incomplete.store(true, Ordering::Relaxed); }
                         });
+                        let (made, ended) = match attempt {
+                            Ok(outcome) => outcome,
+                            Err(error) => {
+                                eprintln!("prewarm worker: {error:#}");
+                                incomplete.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                        };
                         rest = &rest[made.min(rest.len())..];
                         match (ended, rest.split_first()) {
                             (Some(why), Some((&n, after))) => {
                                 // The one it was at.
                                 println!("pipeline {n} {}: {why}", keys[n]);
-                                let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
+                                if writeln!(lock(&bad_out), "{} {why}", keys[n]).is_err() {
+                                    incomplete.store(true, Ordering::Relaxed);
+                                }
                                 lock(&state).2 += 1;
                                 rest = after;
                             }
@@ -115,15 +134,17 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     times.sort_by(f64::total_cmp);
     let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().unwrap_or(0.0);
     println!(
-        "{} made in {:.0} s ({refused} have no host pipeline, {crashed} ended their process); ms each: median {:.1}, p90 {:.1}, p99 {:.1}, most {:.0}, sum {:.0} s",
+        "{} completed in {:.0} s ({} ready, {refused} unavailable, {crashed} worker crashes); ms each: median {:.1}, p90 {:.1}, p99 {:.1}, most {:.0}, sum {:.0} s",
         times.len(),
         began.elapsed().as_secs_f64(),
+        times.len() - refused,
         at(0.5),
         at(0.9),
         at(0.99),
         times.last().copied().unwrap_or(0.0),
         times.iter().sum::<f64>() / 1e3
     );
+    anyhow::ensure!(!incomplete.load(Ordering::Relaxed), "pipeline prewarm incomplete");
     Ok(())
 }
 
@@ -132,7 +153,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// Has a process make `these`; how many it made, and how it ended if not well.
-fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Option<String>) {
+fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> Result<(usize, Option<String>)> {
     let list: Vec<String> = these.iter().map(usize::to_string).collect();
     let spawned = std::env::current_exe().and_then(|exe| {
         use std::os::windows::process::CommandExt;
@@ -145,12 +166,13 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
             .creation_flags(IDLE_PRIORITY_CLASS)
             .spawn()
     });
-    let Ok(mut process) = spawned else { return (these.len(), None) };
-    let Some(out) = process.stdout.take() else { return (these.len(), None) };
+    let mut process = spawned.context("starting prewarm worker")?;
+    let out = process.stdout.take().context("opening prewarm worker output")?;
     let process = Mutex::new(process);
     let (heard, over) = (Mutex::new(Instant::now()), AtomicBool::new(false));
     let hung = AtomicBool::new(false);
     let mut made = 0;
+    let mut active = None;
     std::thread::scope(|s| {
         s.spawn(|| {
             while !over.load(Ordering::Relaxed) {
@@ -165,12 +187,19 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
         for line in BufReader::new(out).lines().map_while(Result::ok) {
             *lock(&heard) = Instant::now();
             let mut words = line.split(' ');
-            if words.next() == Some("made")
+            let tag = words.next();
+            if tag == Some("at") {
+                active = words.next().and_then(|v| v.parse::<usize>().ok());
+            }
+            if tag == Some("made")
                 && let (Some(n), Some(ms), Some(there)) = (words.next(), words.next(), words.next())
                 && let (Ok(n), Ok(ms)) = (n.parse(), ms.parse())
             {
-                made += 1;
-                each(n, ms, there == "1");
+                if these.get(made) == Some(&n) && active == Some(n) {
+                    made += 1;
+                    each(n, ms, there == "1");
+                    active = None;
+                }
             }
         }
         over.store(true, Ordering::Relaxed);
@@ -178,14 +207,16 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
     let status = lock(&process).wait();
     let well = status.as_ref().is_ok_and(|s| s.success());
     if well {
-        return (these.len(), None);
+        anyhow::ensure!(made == these.len(), "worker reported {made} of {} pipelines", these.len());
+        return Ok((made, None));
     }
     let why = if hung.load(Ordering::Relaxed) {
         format!("hung for {} s", LONGEST.as_secs())
     } else {
         status.map_or_else(|e| e.to_string(), |s| format!("{s}"))
     };
-    (made, Some(why))
+    anyhow::ensure!(active.is_some() && active.as_ref() == these.get(made), "worker stopped outside a pipeline: {why}");
+    Ok((made, Some(why)))
 }
 
 /// What such a process does.

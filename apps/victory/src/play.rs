@@ -343,6 +343,20 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
             std::env::set_var(k, v);
         }
     }
+    if let Some(jobs) = s.get("VICTORY_PREWARM_USED_JOBS") {
+        let jobs = jobs.parse::<usize>().context("invalid prewarm worker count")?;
+        anyhow::ensure!((1..=32).contains(&jobs), "prewarm needs 1 to 32 workers");
+        let cache = victory_core::Config::load()?.cache_subdir("pipelines")?;
+        if cache.join("early-pipelines.txt").is_file() {
+            let status = std::process::Command::new(&program)
+                .args(["warm", "--used", "--jobs", &jobs.to_string()])
+                .env_remove("VICTORY_LOG_FILE")
+                .status().context("starting the prewarm process")?;
+            anyhow::ensure!(status.success(), "pipeline prewarm failed ({status})");
+        } else {
+            println!("No first-use list yet. This session will record pipelines for the next launch.");
+        }
+    }
     Ok(Ready { exe, series_s })
 }
 
