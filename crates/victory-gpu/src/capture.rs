@@ -8,6 +8,9 @@ use std::path::PathBuf;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
+#[cfg(feature = "diagnostics")]
+pub(crate) mod scene;
+
 /// The folder frames go to, if capturing.
 pub(crate) fn folder() -> Option<&'static PathBuf> {
     static FOLDER: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
@@ -154,7 +157,7 @@ pub(crate) fn wanted(n: u64) -> bool {
     let in_world = world_on() && first != u64::MAX && n > first && (n - first).is_multiple_of(8);
     static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let every = *EVERY.get_or_init(|| std::env::var("VICTORY_SAMPLE_FRAMES").ok().and_then(|s| s.parse().ok()).unwrap_or(0));
-    folder().is_some() && ((every > 0 && n.is_multiple_of(every)) || n.is_power_of_two() || listed(n) || before_world || in_world)
+    folder().is_some() && ((every > 0 && n.is_multiple_of(every)) || n.is_power_of_two() || listed(n) || scene::image_requested(n) || before_world || in_world)
 }
 
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
@@ -542,6 +545,7 @@ fn half(h: u16) -> f32 {
     let (sign, exp, man) = ((h >> 15) as u32, ((h >> 10) & 0x1f) as i32, (h & 0x3ff) as f32);
     let v = match exp {
         0 => man * 2f32.powi(-24),
+        31 if man != 0.0 => f32::NAN,
         31 => f32::INFINITY,
         e => (1.0 + man / 1024.0) * 2f32.powi(e - 15),
     };
@@ -607,6 +611,17 @@ fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option
         15..=16 => (8, Box::new(move |b| [f32::from_bits(u32_at(b, 0)), f32::from_bits(u32_at(b, 1)), 0.0])),
         35..=38 => (4, Box::new(move |b| [f32::from(u16_at(b, 0)), f32::from(u16_at(b, 1)), 0.0])),
         48..=52 => (2, Box::new(move |b| [f32::from(b[0]), f32::from(b[1]), 0.0])),
+        // R32_UINT full/half-res lighting targets hold packed R9G9B9E5 light;
+        // decode them as RGB rather than raw float bit-reinterpretation.
+        42 if w >= 640 && h >= 360 => (4, Box::new(move |b| {
+            let v = u32_at(b, 0);
+            let scale = 2f32.powi((v >> 27) as i32 - 24);
+            [
+                (v & 0x1ff) as f32 * scale,
+                ((v >> 9) & 0x1ff) as f32 * scale,
+                ((v >> 18) & 0x1ff) as f32 * scale,
+            ]
+        })),
         // Single channels (and depth planes): shown as grey.
         39..=43 => (4, Box::new(move |b| [f32::from_bits(u32_at(b, 0)); 3])),
         19..=22 => (8, Box::new(move |b| [f32::from_bits(u32_at(b, 0)); 3])),
@@ -620,7 +635,7 @@ fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option
         .flat_map(|y| (0..w).map(move |x| (x, y)))
         .map(|(x, y)| decode(px(x, y, n)))
         .collect();
-    let grey = matches!(format, 19..=22 | 39..=47 | 53..=65);
+    let grey = matches!(format, 19..=22 | 39..=47 | 53..=65) && !(format == 42 && w >= 640 && h >= 360);
     let finite = values.iter().flatten().copied().filter(|v| v.is_finite());
     let (low, high) = if grey {
         finite.fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(v), h.max(v)))

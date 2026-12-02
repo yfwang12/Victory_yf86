@@ -40,11 +40,16 @@ impl Mode {
     }
 
     /// The render size over the output size (DLSS's ratios).
+    ///
+    /// Balanced uses `0.5802` so truncation matches Streamline's exact DLSS
+    /// Balanced optimal render dimensions (`1485x835` at 1440p and `2227x1253`
+    /// at 4K) with `render == optimal` (avoiding DLSS sub-rectangle white-block
+    /// artifacts observed whenever `render < optimal`).
     pub fn scale(self) -> f32 {
         match self {
             Mode::Dlaa => 1.0,
             Mode::Quality => 2.0 / 3.0,
-            Mode::Balanced => 0.58,
+            Mode::Balanced => 0.5802,
             Mode::Performance => 0.5,
             Mode::UltraPerformance => 1.0 / 3.0,
         }
@@ -373,7 +378,8 @@ mod tests {
             assert_eq!(Mode::from_name(mode.name()), Some(mode));
         }
         assert_eq!(Mode::Quality.render_size(out), [1706, 960]);
-        assert_eq!(Mode::Balanced.render_size(out), [1484, 835]);
+        assert_eq!(Mode::Balanced.render_size(out), [1485, 835]);
+        assert_eq!(Mode::Balanced.render_size([3840, 2160]), [2227, 1253]);
         // Series S: a 1280x720 scene for a 1920x1080 output is quality.
         let s = |mode: u32| optimal_1440p(mode).map(|[w, h]| [w * 3 / 4, h * 3 / 4]);
         assert_eq!(pick_mode([1280, 720], [1920, 1080], s), Some(abi::DLSS_MAX_QUALITY));

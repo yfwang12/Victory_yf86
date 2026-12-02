@@ -1055,6 +1055,7 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
             far = camera.far,
             fov = camera.fov_y,
             formats = ?formats(&textures),
+            tex_sizes = ?tex_sizes(&textures),
             evaluations = all,
             "DLSS: upscaling recorded in place of the title's FidelityFX"
         );
@@ -1073,6 +1074,18 @@ fn formats(textures: &Textures) -> Vec<i32> {
         .map(|(t, _)| {
             // SAFETY: a live texture.
             unsafe { t.GetDesc() }.Format.0
+        })
+        .collect()
+}
+
+fn tex_sizes(textures: &Textures) -> Vec<[u32; 2]> {
+    textures
+        .iter()
+        .flatten()
+        .map(|(t, _)| {
+            // SAFETY: a live texture.
+            let d = unsafe { t.GetDesc() };
+            [d.Width as u32, d.Height]
         })
         .collect()
 }
@@ -1965,7 +1978,7 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
             host.present_planes(&base, 0, None, frame);
             std::thread::sleep(std::time::Duration::from_millis(16));
         }
-        crate::host::settle_for_fence();
+        crate::host::settle_for_resource(crate::host::SettleSource::External);
         lines.push(format!(
             "frame generation: 180 presents, {} with it on, {} frames shown by it, {} presents tagged with a colour without the interface, status {:#x} (0 is fine){}",
             FG_ON_ALL.load(Relaxed) - on,

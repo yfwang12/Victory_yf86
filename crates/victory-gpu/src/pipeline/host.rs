@@ -381,6 +381,8 @@ pub(crate) struct HostPipeline {
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
+    /// At least one depth or stencil operation may change a bound DSV.
+    pub(crate) writes_dsv: bool,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
@@ -398,6 +400,18 @@ pub(crate) struct HostPipeline {
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) state: String,
+}
+
+fn writes_dsv(state: &D3D12_DEPTH_STENCIL_DESC) -> bool {
+    let changes_stencil = |face: &D3D12_DEPTH_STENCILOP_DESC| {
+        [face.StencilFailOp, face.StencilDepthFailOp, face.StencilPassOp]
+            .iter()
+            .any(|&op| op != D3D12_STENCIL_OP_KEEP)
+    };
+    (state.DepthEnable.as_bool() && state.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL)
+        || (state.StencilEnable.as_bool()
+            && state.StencilWriteMask != 0
+            && (changes_stencil(&state.FrontFace) || changes_stencil(&state.BackFace)))
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -643,6 +657,7 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
+                writes_dsv: false,
                 pso,
                 root,
                 stages: bound,
@@ -696,6 +711,7 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
+                writes_dsv: writes_dsv(&g.depth),
                 pso,
                 root,
                 stages: bound,
@@ -812,6 +828,7 @@ impl HostPipeline {
         Some(HostPipeline {
             compute: false,
             mesh: false,
+            writes_dsv: writes_dsv(&g.depth),
             pso,
             root,
             stages: bound,
@@ -1124,6 +1141,22 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::*;
+
+    #[test]
+    fn tracks_depth_and_stencil_writers_separately_from_tests() {
+        let mut depth = GraphicsState::default().depth;
+        assert!(writes_dsv(&depth));
+        depth.DepthEnable = false.into();
+        assert!(!writes_dsv(&depth));
+        depth.DepthEnable = true.into();
+        depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        depth.StencilEnable = true.into();
+        assert!(!writes_dsv(&depth));
+        depth.BackFace.StencilDepthFailOp = D3D12_STENCIL_OP_REPLACE;
+        assert!(writes_dsv(&depth));
+        depth.StencilWriteMask = 0;
+        assert!(!writes_dsv(&depth));
+    }
 
     /// A triangle mesh shader of our own and a pixel shader for it.
     const MS: &str = "struct V { float4 p : SV_Position; };

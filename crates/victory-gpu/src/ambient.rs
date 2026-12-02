@@ -65,9 +65,68 @@ pub(crate) enum Role {
     /// Adds the lamps' light to what the air scatters (the last program
     /// that writes that volume before it is summed up along the view).
     Air,
+    /// Early indirect writers into the half-res `f26` reflection radiance
+    /// buffers (`CS_DeferredFallbacks*_SkyProbe_*`, `CS_DummyResolve_*`).
+    ReflectionSeed,
     /// Gives the reflection rays that found nothing the sky's light
     /// (`CS_RayMiss`, not `CS_RayMiss_Volumetrics` nor the screen probes').
     Miss,
+    /// Screen-space hits are written after the ray-miss estimate
+    /// (`CS_ResolveScreenSpace_*`, standard and `GBufferSSR`).
+    ScreenReflection,
+    /// Full-res diffuse/specular final gather (`CS_FinalGather_*`, 16x16 tiled
+    /// indirect) writing `2560x1440` `f26` and `f42` radiance inputs to
+    /// `CS_ScreenProbes_TemporalResolve`.
+    FinalGather,
+    /// Full-res reflection spatial filter (`CS_SpatialFilter_*`, 16x16 tiled
+    /// indirect) writing `2560x1440` `f26` and `f10` inputs to
+    /// `CS_TemporalResolve2_Opaque`.
+    SpatialFilter,
+    /// Full-res specular temporal resolve (16x16 tiled indirect, opaque and water).
+    SpecularTemporal,
+    /// Full-res specular bilateral blur (16x16 tiled indirect).
+    SpecularBlur,
+    /// Full-res specular history update (16x16 tiled indirect).
+    SpecularHistory,
+}
+
+impl Role {
+    /// Whether this indirect tiled GI/reflection pass needs its unwritten UAV
+    /// targets cleared to zero once per command list before the first indirect
+    /// dispatch so inactive tiles cannot keep stale radiance from earlier scenes.
+    pub(crate) fn clears_before(self) -> bool {
+        matches!(
+            self,
+            Role::ReflectionSeed
+                | Role::Miss
+                | Role::ScreenReflection
+                | Role::FinalGather
+                | Role::SpatialFilter
+                | Role::SpecularTemporal
+                | Role::SpecularBlur
+                | Role::SpecularHistory
+        )
+    }
+
+    /// Which DXGI UAV formats (`26` = R11G11B10_FLOAT, `42` = R32_UINT / packed
+    /// R9G9B9E5, `10` = R16G16B16A16_FLOAT) this role may clear before dispatch.
+    pub(crate) fn clear_formats(self) -> &'static [u32] {
+        match self {
+            Role::ReflectionSeed | Role::Miss | Role::ScreenReflection => &[26],
+            Role::FinalGather => &[26, 42],
+            Role::SpatialFilter => &[26, 10],
+            Role::SpecularTemporal | Role::SpecularBlur | Role::SpecularHistory => &[42],
+            _ => &[],
+        }
+    }
+
+    /// Whether this role runs a post-dispatch pass in `after()`.
+    pub(crate) fn runs_after(self) -> bool {
+        matches!(
+            self,
+            Role::Resolve | Role::Radiance | Role::Air | Role::Miss | Role::ScreenReflection | Role::SpecularHistory
+        )
+    }
 }
 
 /// The program's part in this, by its name in the container.
@@ -79,6 +138,23 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Radiance)
     } else if has(b"CS_AccumulateLocalLightInscatteringVolume") {
         Some(Role::Air)
+    } else if has(b"CS_DeferredFallbacksWater_SkyProbe_")
+        || has(b"CS_DeferredFallbacksAlpha_SkyProbe_")
+        || has(b"CS_DummyResolve_")
+    {
+        Some(Role::ReflectionSeed)
+    } else if has(b"CS_ResolveScreenSpace_") {
+        Some(Role::ScreenReflection)
+    } else if has(b"CS_FinalGather_") {
+        Some(Role::FinalGather)
+    } else if has(b"CS_SpatialFilter_") || has(b"CS_SpatialFilterAlpha_") {
+        Some(Role::SpatialFilter)
+    } else if has(b"CS_TemporalResolve2_Opaque_") || has(b"CS_TemporalResolve2_Water_") {
+        Some(Role::SpecularTemporal)
+    } else if has(b"CS_BilateralBlurAndUpdateHistory_") || has(b"CS_UpdateHistory_") {
+        Some(Role::SpecularHistory)
+    } else if has(b"CS_BilateralBlur_") {
+        Some(Role::SpecularBlur)
     } else if is_miss(container) {
         Some(Role::Miss)
     } else {
@@ -98,6 +174,9 @@ fn is_miss(container: &[u8]) -> bool {
 /// and reads the scene's depth, and where the other writes the light of
 /// visible surfaces: root parameter and place in its table, in dwords.
 pub(crate) const LIGHT: (u8, u32) = (1, 176);
+/// Temporal history diffuse GI UAV written alongside [`LIGHT`] by
+/// `CS_ScreenProbes_TemporalResolve_*`.
+pub(crate) const LIGHT_HISTORY: (u8, u32) = (1, 160);
 pub(crate) const DEPTH: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
@@ -107,6 +186,9 @@ pub(crate) const AIR: (u8, u32) = (1, 32);
 /// of the picture's size).
 pub(crate) const MISS_LIGHT: (u8, u32) = (1, 104);
 pub(crate) const MISS_DEPTH: (u8, u32) = (0, 1000);
+/// Full-res packed R9G9B9E5 (R32_UINT) specular reflection UAV places.
+pub(crate) const SPECULAR_TEMPORAL: (u8, u32) = (1, 128);
+pub(crate) const SPECULAR_BLUR: (u8, u32) = (1, 40);
 /// The miss program's first root constant: which surfaces its rays are of.
 pub(crate) const MISS_OPAQUE: u32 = 0;
 pub(crate) const MISS_ALPHA: u32 = 1;
@@ -132,10 +214,19 @@ fn set() -> Set {
     *SET.get_or_init(|| parse(&std::env::var("VICTORY_AMBIENT").unwrap_or_default()))
 }
 
+/// Whether stale tiled full-res specular buffers are cleared before their
+/// indirect tiled dispatches and sanitized afterwards (`VICTORY_CLEAR_STALE_SPECULAR`;
+/// on by default when the stand-in is active, `0` disables it).
+pub(crate) fn clear_stale_specular() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CLEAR_STALE_SPECULAR").is_none_or(|v| v != "0"))
+}
+
 /// Whether a stand-in is on (for the diffuse light or for reflections):
 /// set, and the title's rays find nothing.
 pub(crate) fn on() -> bool {
-    (set() != Set::Off || specular().is_some()) && !crate::pipeline::builder_runs()
+    (set() != Set::Off || specular().is_some() || screen_cap().is_some() || clear_stale_specular())
+        && !crate::pipeline::builder_runs()
 }
 
 /// `VICTORY_AMBIENT_SPECULAR=<share>[,<sky>]`: reflections whose rays found
@@ -159,6 +250,12 @@ fn parse_specular(set: &str) -> Option<Specular> {
 fn specular() -> Option<Specular> {
     static SET: OnceLock<Option<Specular>> = OnceLock::new();
     *SET.get_or_init(|| parse_specular(&std::env::var("VICTORY_AMBIENT_SPECULAR").unwrap_or_default()))
+}
+
+fn screen_cap() -> Option<f32> {
+    static VALUE: OnceLock<Option<f32>> = OnceLock::new();
+    *VALUE.get_or_init(|| std::env::var("VICTORY_SCREEN_REFLECTION_CAP").ok()?.parse::<f32>().ok()
+        .filter(|v| v.is_finite() && *v > 0.0))
 }
 
 /// `VICTORY_AMBIENT_ONCE=1`: the estimate is one bounce of the light the
@@ -241,27 +338,62 @@ RWTexture2D<float3> radiance : register(u0);
 void keep(uint3 at : SV_DispatchThreadID) {
     uint w, h;
     radiance.GetDimensions(w, h);
+    uint idx = at.y * CX + at.x;
+    float4 room = cells[CELLS];
+    float standin_floor = room.a > 0.0 ? max(dot(max(room.rgb, 0.0), LUMA) * max(level, 0.1), 1e-4) : 0.0;
     float3 sum = 0;
     for (uint y = 0; y < 5; y++) for (uint x = 0; x < 5; x++) {
         uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / 5.0) * float2(w, h) / float2(CX, CY));
         float3 c = max(radiance[p], 0.0);
         c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
         // Lamps and glints count, but not for everything.
-        c /= max(1.0, dot(c, LUMA) / 20.0);
-        // Not the stand-in's own light, reflected (`once`).
-        float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
-        sum += once > 0.0 && share.y > 0.0 ? c * saturate(share.x) : c;
+        float cl = dot(c, LUMA);
+        c /= max(1.0, cl / 20.0);
+        cl = dot(c, LUMA);
+        // Not the stand-in's own light, reflected (`once`). Never zero out a
+        // bright lamp or direct-lit surface that just panned into a dark cell.
+        float4 share = cells[SHARES + idx * 25 + y * 5 + x];
+        if (once > 0.0 && share.y > 0.0) {
+            float direct_floor = standin_floor > 0.0 ? saturate(1.0 - standin_floor / max(cl, 1e-6)) : 0.0;
+            sum += c * max(saturate(share.x), direct_floor);
+        } else {
+            sum += c;
+        }
     }
-    cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
+    cells[idx] = float4(sum / 25.0, 1.0);
 }
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
 void mean() {
-    float3 sum = 0;
-    for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
+    // Log-luminance geometric mean so a few bright windows (5-15% of the view)
+    // cannot inflate the room's ambient baseline 50x, while uniformly bright
+    // outdoor scenes keep their true luminance.
+    float log_sum = 0.0;
+    float3 chroma_sum = 0.0;
+    float chroma_w = 0.0;
+    for (uint i = 0; i < CELLS; i++) {
+        float3 c = max(cells[i].rgb, 0.0);
+        float l = dot(c, LUMA);
+        log_sum += log2(max(l, 1e-4));
+        float w = min(l, 0.5) + 1e-4;
+        chroma_sum += (c / max(l, 1e-4)) * w;
+        chroma_w += w;
+    }
+    float geo_luma = exp2(log_sum / float(CELLS));
+    float3 tint = chroma_sum / max(chroma_w, 1e-6);
+    float tint_luma = max(dot(tint, LUMA), 1e-4);
+    float3 now = tint * (geo_luma / tint_luma);
     float4 was = cells[CELLS];
-    float3 now = sum / CELLS;
-    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
+    float rate = follow;
+    if (was.a > 0.0) {
+        float was_l = max(dot(was.rgb, LUMA), 1e-4);
+        float ratio = geo_luma / was_l;
+        // Smooth continuous ramp instead of a sharp 4x/0.25x cliff jump, while
+        // keeping fast linear recovery on real scene cuts and startup.
+        float jump = max(ratio, 1.0 / max(ratio, 1e-4));
+        rate = lerp(follow, 0.45, smoothstep(3.0, 6.0, jump));
+    }
+    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, rate) : now, 1.0);
 }
 #endif
 
@@ -332,10 +464,71 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
 
 #ifdef REFLECT
 RWTexture2D<float3> reflected : register(u0);
+groupshared float3 s_ref[12][12];
+// Limit radiance and suppress isolated 1x1..2x2 fireflies in the completed
+// half-res reflection buffer using a 5x5 outer-ring check so real edges and
+// highlights crossing the perimeter stay sharp.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void limit_screen_reflection(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    reflected.GetDimensions(w, h);
+    int2 base = int2(gid.xy) * 8 - 2;
+    uint lid = gtid.y * 8 + gtid.x;
+    for (uint k = lid; k < 144u; k += 64u) {
+        uint ly = k / 12u;
+        uint lx = k % 12u;
+        int2 p = clamp(base + int2(lx, ly), int2(0, 0), int2(max(int(w) - 1, 0), max(int(h) - 1, 0)));
+        float3 c = reflected[p];
+        s_ref[ly][lx] = (any(isnan(c)) || any(isinf(c))) ? 0.0 : max(c, 0.0);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (at.x >= w || at.y >= h) return;
+    float3 color = s_ref[gtid.y + 2][gtid.x + 2];
+    float light = dot(color, LUMA);
+    bool changed = false;
+    if (light > 1e-6) {
+        float r_max1 = 0.0;
+        float r_max2 = 0.0;
+        float r_sum = 0.0;
+        [unroll] for (int dy = -2; dy <= 2; dy++) {
+            [unroll] for (int dx = -2; dx <= 2; dx++) {
+                if (abs(dx) != 2 && abs(dy) != 2) continue;
+                float nl = dot(s_ref[int(gtid.y) + 2 + dy][int(gtid.x) + 2 + dx], LUMA);
+                if (nl > r_max1) { r_max2 = r_max1; r_max1 = nl; }
+                else if (nl > r_max2) { r_max2 = nl; }
+                r_sum += nl;
+            }
+        }
+        float r_avg = r_sum * 0.0625;
+        if (light > max(r_max2 * 2.5, 0.0015) && light > r_avg * 3.5) {
+            float target = max(r_max2 * 1.15, r_avg * 1.25);
+            color *= target / light;
+            light = target;
+            changed = true;
+        }
+    }
+    float4 room = cells[CELLS];
+    if (room.a > 0.0 && !any(isnan(room.rgb)) && !any(isinf(room.rgb))) {
+        float limit = max(0.001, dot(room.rgb, LUMA) * level);
+        float knee = limit * 0.75;
+        if (light > knee) {
+            float excess = light - knee;
+            float span = max(limit - knee, 1e-6);
+            float mapped = knee + span * (excess / (excess + span));
+            color *= mapped / max(light, 1e-6);
+            changed = true;
+        }
+    }
+    if (changed || any(isnan(reflected[at.xy])) || any(isinf(reflected[at.xy]))) {
+        reflected[at.xy] = color;
+    }
+}
 // Each texel of the reflections' image (half the picture's size): the light
 // the points around send along the reflected direction, as `raise` takes it
 // along the normal; `level` is the share, `constant` the share of the
-// title's sky kept, made no brighter than that.
+// title's sky kept, attenuated indoors where missing BVH walls leak bright
+// sky onto dark mirrors, eyes and floors.
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void reflect_light(uint3 at : SV_DispatchThreadID) {
@@ -376,13 +569,129 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     // for an even spread of directions, a little less for a smooth image.
     float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
     found = clamp(found, 0.1 * all, 3.0 * all);
-    found = lerp(found, cells[CELLS].rgb, 0.2) * level;
+    float3 room_rgb = max(cells[CELLS].rgb, 0.0);
+    float room_luma = max(dot(room_rgb, LUMA), 1e-4);
+    float found_luma = dot(found, LUMA);
+    float found_cap = room_luma * 3.0;
+    if (found_luma > found_cap) found *= found_cap / max(found_luma, 1e-6);
+    found = lerp(found, room_rgb, 0.2) * level;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
     float has = dot(was, LUMA);
-    was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
-    reflected[at.xy] = lerp(found, was, constant);
+    float target_luma = dot(found, LUMA);
+    was *= min(1.0, target_luma / max(has, 1e-6));
+    // Outdoors sky/room ratio is small (~2-6); indoors missing BVH walls leak
+    // bright outdoor sky into mirrors/eyes/floors (ratio ~50-1000).
+    float sky_ratio = has / max(target_luma, 1e-4);
+    float sky_keep = constant * (1.0 - smoothstep(8.0, 40.0, sky_ratio));
+    reflected[at.xy] = lerp(found, was, sky_keep);
+}
+#endif
+
+#ifdef CLEAR_U32
+RWTexture2D<uint> clear_dst : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void clear_u32(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    clear_dst.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    clear_dst[at.xy] = 0u;
+}
+#endif
+
+#ifdef CLEAR_F3
+RWTexture2D<float3> clear_f3_dst : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void clear_f3(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    clear_f3_dst.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    clear_f3_dst[at.xy] = float3(0.0, 0.0, 0.0);
+}
+#endif
+
+#ifdef CLEAR_F4
+RWTexture2D<float4> clear_f4_dst : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void clear_f4(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    clear_f4_dst.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    clear_f4_dst[at.xy] = float4(0.0, 0.0, 0.0, 0.0);
+}
+#endif
+
+#ifdef SANITIZE
+RWTexture2D<uint> spec : register(u0);
+float3 unpack_s(uint v) {
+    return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
+}
+uint pack_s(float3 c) {
+    c = clamp(c, 0.0, 65408.0);
+    float top = max(c.r, max(c.g, c.b));
+    int e = clamp(int(floor(log2(max(top, 1e-9)))) + 16, 0, 31);
+    float scale = exp2(float(24 - e));
+    if (top * scale >= 511.5) { e = min(e + 1, 31); scale = exp2(float(24 - e)); }
+    uint3 m = min(uint3(c * scale + 0.5), 511u);
+    return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
+}
+groupshared float3 s_spec[12][12];
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void sanitize_specular(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    spec.GetDimensions(w, h);
+    int2 base = int2(gid.xy) * 8 - 2;
+    uint lid = gtid.y * 8 + gtid.x;
+    for (uint k = lid; k < 144u; k += 64u) {
+        uint ly = k / 12u;
+        uint lx = k % 12u;
+        int2 p = clamp(base + int2(lx, ly), int2(0, 0), int2(max(int(w) - 1, 0), max(int(h) - 1, 0)));
+        float3 c = unpack_s(spec[p]);
+        s_spec[ly][lx] = (any(isnan(c)) || any(isinf(c))) ? 0.0 : max(c, 0.0);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (at.x >= w || at.y >= h) return;
+    float3 c = s_spec[gtid.y + 2][gtid.x + 2];
+    float l = dot(c, LUMA);
+    if (l <= 1e-6) return;
+    bool changed = false;
+    float r_max1 = 0.0;
+    float r_max2 = 0.0;
+    float r_sum = 0.0;
+    [unroll] for (int dy = -2; dy <= 2; dy++) {
+        [unroll] for (int dx = -2; dx <= 2; dx++) {
+            if (abs(dx) != 2 && abs(dy) != 2) continue;
+            float nl = dot(s_spec[int(gtid.y) + 2 + dy][int(gtid.x) + 2 + dx], LUMA);
+            if (nl > r_max1) { r_max2 = r_max1; r_max1 = nl; }
+            else if (nl > r_max2) { r_max2 = nl; }
+            r_sum += nl;
+        }
+    }
+    float r_avg = r_sum * 0.0625;
+    if (l > max(r_max2 * 2.5, 0.0015) && l > r_avg * 3.5) {
+        float target = max(r_max2 * 1.15, r_avg * 1.25);
+        c *= target / l;
+        l = target;
+        changed = true;
+    }
+    float4 room = cells[CELLS];
+    if (level > 0.0 && room.a > 0.0 && !any(isnan(room.rgb)) && !any(isinf(room.rgb))) {
+        float limit = max(0.002, dot(room.rgb, LUMA) * level);
+        float knee = limit * 0.75;
+        if (l > knee) {
+            float excess = l - knee;
+            float span = max(limit - knee, 1e-6);
+            float mapped = knee + span * (excess / (excess + span));
+            c *= mapped / max(l, 1e-6);
+            changed = true;
+        }
+    }
+    if (changed) spec[at.xy] = pack_s(c);
 }
 #endif
 
@@ -400,9 +709,20 @@ uint pack(float3 c) {
     uint3 m = min(uint3(c * scale + 0.5), 511u);
     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
 }
+groupshared float3 s_gi[12][12];
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
-void raise(uint3 at : SV_DispatchThreadID) {
+void raise(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 at : SV_DispatchThreadID) {
+    int2 base = int2(gid.xy) * 8 - 2;
+    uint lid = gtid.y * 8 + gtid.x;
+    for (uint k = lid; k < 144u; k += 64u) {
+        uint ly = k / 12u;
+        uint lx = k % 12u;
+        int2 q = clamp(base + int2(lx, ly), int2(0, 0), int2(max(int(width) - 1, 0), max(int(height) - 1, 0)));
+        float3 u = unpack(light[q]);
+        s_gi[ly][lx] = (any(isnan(u)) || any(isinf(u))) ? 0.0 : max(u, 0.0);
+    }
+    GroupMemoryBarrierWithGroupSync();
     float2 size = float2(width, height);
     if (at.x >= width || at.y >= height) return;
     int2 p = int2(at.xy);
@@ -458,7 +778,30 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
-    float3 was = unpack(light[p]);
+    float3 was = s_gi[gtid.y + 2][gtid.x + 2];
+    // Suppress isolated 1x1..2x2 screen-probe fireflies in dark indoor rooms
+    // via a 5x5 outer-ring check so smooth bright regions (windows, lamps,
+    // outdoor sky) and sharp edges crossing the perimeter stay intact.
+    float was_l = dot(was, LUMA);
+    if (was_l > 0.0015) {
+        float r_max1 = 0.0;
+        float r_max2 = 0.0;
+        float r_sum = 0.0;
+        [unroll] for (int dy = -2; dy <= 2; dy++) {
+            [unroll] for (int dx = -2; dx <= 2; dx++) {
+                if (abs(dx) != 2 && abs(dy) != 2) continue;
+                float nl = dot(s_gi[int(gtid.y) + 2 + dy][int(gtid.x) + 2 + dx], LUMA);
+                if (nl > r_max1) { r_max2 = r_max1; r_max1 = nl; }
+                else if (nl > r_max2) { r_max2 = nl; }
+                r_sum += nl;
+            }
+        }
+        float r_avg = r_sum * 0.0625;
+        if (was_l > max(r_max2 * 2.5, dot(found, LUMA) * 1.4) && was_l > r_avg * 3.5) {
+            float target = max(r_max2 * 1.15, r_avg * 1.25);
+            was *= target / was_l;
+        }
+    }
     // Magenta/violet garbage the probes' memory held (green far under red and
     // blue): dropped, as VIctory-Belobug-AMD does (ambient.rs, "Filter magenta
     // garbage probes"). Seen on an RTX 5080 as a purple-blue glow on a lit
@@ -506,6 +849,11 @@ struct Pass {
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
+    screen_cap: Option<ID3D12PipelineState>,
+    clear_u32: ID3D12PipelineState,
+    clear_f3: ID3D12PipelineState,
+    clear_f4: ID3D12PipelineState,
+    sanitize: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
 }
@@ -542,6 +890,11 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
+    let screen_cap = screen_cap().map(|_| pipeline("REFLECT", s!("limit_screen_reflection"))).transpose()?;
+    let clear_u32 = pipeline("CLEAR_U32", s!("clear_u32"))?;
+    let clear_f3 = pipeline("CLEAR_F3", s!("clear_f3"))?;
+    let clear_f4 = pipeline("CLEAR_F4", s!("clear_f4"))?;
+    let sanitize = pipeline("SANITIZE", s!("sanitize_specular"))?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -552,6 +905,11 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         raise,
         air,
         reflect,
+        screen_cap,
+        clear_u32,
+        clear_f3,
+        clear_f4,
+        sanitize,
         cells: made(CELL_BYTES)?,
         points: made(u64::from(px) * u64::from(py) * 48)?,
         point_grid: [px, py],
@@ -583,6 +941,9 @@ static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(
 pub(crate) struct Views {
     /// The image the title's program just wrote.
     pub(crate) image: D3D12_GPU_DESCRIPTOR_HANDLE,
+    /// Optional secondary packed R9G9B9E5 UAV (e.g. `CS_ScreenProbes_TemporalResolve`
+    /// temporal history at `(1, 160)`) to sanitize for fireflies alongside `image`.
+    pub(crate) extra_uav: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
     /// The scene's depth, for [`Role::Resolve`].
     pub(crate) depth: D3D12_GPU_DESCRIPTOR_HANDLE,
     /// The size of the image, and how many slices it has.
@@ -590,6 +951,15 @@ pub(crate) struct Views {
     pub(crate) slices: u32,
     /// The size of the depth (the image's but for [`Role::Miss`]).
     pub(crate) depth_size: [u32; 2],
+}
+
+/// One 2D texture UAV to clear to zero before an indirect tiled GI/reflection
+/// dispatch so inactive tiles cannot keep stale radiance from earlier scenes.
+pub(crate) struct ClearTarget {
+    pub(crate) handle: D3D12_GPU_DESCRIPTOR_HANDLE,
+    /// DXGI format (`42` = R32_UINT, `26` = R11G11B10_FLOAT, `10` = R16G16B16A16_FLOAT).
+    pub(crate) format: u32,
+    pub(crate) size: [u32; 2],
 }
 
 /// For the line every ten seconds: what the stand-in for reflections did.
@@ -679,26 +1049,99 @@ pub(crate) fn note_miss(note: MissNote) {
     );
 }
 
+/// Before an indirect tiled GI or reflection program runs: clears each
+/// listed UAV (`f42`, `f26`, or `f10`) to zero once per command list so tiles
+/// not touched by this frame's indirect tile list cannot keep stale radiance
+/// from earlier scenes.
+pub(crate) fn clear_targets(list: &HostList, role: Role, targets: &[ClearTarget]) -> bool {
+    if !role.clears_before() || !clear_stale_specular() || targets.is_empty() {
+        return false;
+    }
+    let Some(pass) = pass() else {
+        return false;
+    };
+    static REPORTED: Mutex<Vec<Role>> = Mutex::new(Vec::new());
+    {
+        let mut seen = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
+        if !seen.contains(&role) {
+            seen.push(role);
+            let summary: Vec<String> = targets
+                .iter()
+                .map(|t| format!("{}x{} f{}", t.size[0], t.size[1], t.format))
+                .collect();
+            tracing::info!(
+                ?role,
+                targets = %summary.join(", "),
+                "clearing stale tiled GI/reflection UAVs before indirect dispatch (VICTORY_CLEAR_STALE_SPECULAR=1)"
+            );
+        }
+    }
+    list.keep(&pass.cells);
+    list.keep(&pass.points);
+    let words = [0u32; 12];
+    let l = &list.list;
+    // SAFETY: an open list with the title's view heap set; `bind` has already
+    // transitioned every UAV in `targets` into UNORDERED_ACCESS.
+    unsafe {
+        uav_barrier(l);
+        l.SetComputeRootSignature(&pass.root);
+        l.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
+        l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+        for t in targets {
+            let pso = match t.format {
+                42 => &pass.clear_u32,
+                26 => &pass.clear_f3,
+                10 => &pass.clear_f4,
+                _ => continue,
+            };
+            l.SetComputeRootDescriptorTable(2, t.handle);
+            l.SetPipelineState(pso);
+            l.Dispatch(t.size[0].div_ceil(8), t.size[1].div_ceil(8), 1);
+        }
+        uav_barrier(l);
+    }
+    list.clear_uav_dirty();
+    true
+}
+
 /// After the title's program of that role, in `list` with the program's view
 /// heap set. Replaces the list's compute root signature and pipeline; false
 /// if it recorded nothing.
 pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     use std::sync::atomic::Ordering;
+    if !role.runs_after() {
+        return false;
+    }
     let Some(pass) = pass() else {
         return false;
     };
     // The share of the estimate, and the constant (for reflections: the
     // share of the title's sky kept); the keep runs for either stand-in.
     let (level, constant) = match (role, set(), specular()) {
+        (Role::ScreenReflection, _, _) => {
+            #[cfg(feature = "diagnostics")]
+            if crate::ab::pick("VICTORY_SCREEN_REFLECTION_CAP") == Some(false) { return false; }
+            let Some(cap) = screen_cap() else { return false };
+            (cap, 0.0)
+        }
+        (Role::SpecularHistory, _, _) => {
+            if !clear_stale_specular() {
+                return false;
+            }
+            (screen_cap().unwrap_or(0.0), 0.0)
+        }
         (Role::Miss, _, Some(s)) => (s.share, s.sky),
         (Role::Miss, _, None) => return false,
-        (Role::Radiance, Set::Off, Some(_)) => (0.0, 0.0),
+        // The caller has enabled at least one pass. Both reflection passes
+        // need the frame's mean even when the diffuse stand-in is off.
+        (Role::Radiance, Set::Off, _) => (0.0, 0.0),
         (_, Set::Off, _) => return false,
         (_, Set::Estimate(level), _) => (level, 0.0f32),
         (_, Set::Constant(level), _) => (0.0, level),
     };
-    let estimate = role == Role::Miss || constant == 0.0;
-    if role != Role::Radiance && estimate && !KEPT.load(Ordering::Relaxed) {
+    let estimate = role == Role::Miss || (role != Role::SpecularHistory && constant == 0.0);
+    if role != Role::Radiance && role != Role::SpecularHistory && estimate && !KEPT.load(Ordering::Relaxed) {
         if role == Role::Miss {
             note_miss(MissNote::NotReady);
         }
@@ -737,7 +1180,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
         l.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
-        l.SetComputeRootDescriptorTable(1, views.depth);
+        if !matches!(role, Role::ScreenReflection | Role::SpecularHistory) {
+            l.SetComputeRootDescriptorTable(1, views.depth);
+        }
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
@@ -747,6 +1192,22 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             uav_barrier(l);
         };
         match role {
+            Role::ScreenReflection => {
+                let cap = pass.screen_cap.as_ref().expect("enabled screen reflection pipeline");
+                run(cap, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                static REPORTED: std::sync::Once = std::sync::Once::new();
+                REPORTED.call_once(|| tracing::info!(size=?views.size, level, "limited resolved screen reflection"));
+            }
+            Role::SpecularHistory => {
+                run(&pass.sanitize, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                static REPORTED: std::sync::Once = std::sync::Once::new();
+                REPORTED.call_once(|| tracing::info!(size=?views.size, level, "sanitized full-res specular reflection history"));
+            }
+            Role::ReflectionSeed
+            | Role::FinalGather
+            | Role::SpatialFilter
+            | Role::SpecularTemporal
+            | Role::SpecularBlur => {}
             Role::Radiance => {
                 run(&pass.keep, 8, 9, 1);
                 run(&pass.mean, 1, 1, 1);
@@ -759,6 +1220,18 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     run(&pass.gather, pass.point_grid[0] / 8, pass.point_grid[1] / 2, 1);
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                // Also remove isolated fireflies from the paired temporal
+                // diffuse GI history buffer (`s1+160`) with `level = 0` (no
+                // room-luminance cap) so spikes cannot recycle across frames.
+                if let Some(hist) = views.extra_uav
+                    && clear_stale_specular()
+                {
+                    let mut hist_words = words;
+                    hist_words[0] = 0.0f32.to_bits();
+                    l.SetComputeRoot32BitConstants(0, 12, hist_words.as_ptr().cast(), 0);
+                    l.SetComputeRootDescriptorTable(2, hist);
+                    run(&pass.sanitize, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                }
             }
             Role::Miss => {
                 // The points afresh, from this frame's depth: the diffuse
@@ -769,6 +1242,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             }
         }
     }
+    list.clear_uav_dirty();
     true
 }
 
@@ -806,6 +1280,23 @@ mod tests {
         assert_eq!(role(b"..CS_RayMiss_de6b91a6_Wrapped.."), Some(Role::Miss));
         assert_eq!(role(b"..CS_RayMiss_Volumetrics_3c5d8c00_Wrapped.."), None);
         assert_eq!(role(b"..CS_ScreenProbe_RayMiss_80a88544_Wrapped.."), None);
+        assert_eq!(role(b"..CS_ResolveScreenSpace_ed816b5d_Wrapped.."), Some(Role::ScreenReflection));
+        assert_eq!(role(b"..CS_ResolveScreenSpace_GBufferSSR_ed816b5d_Wrapped.."), Some(Role::ScreenReflection));
+        assert_eq!(role(b"..CS_DeferredFallbacksWater_SkyProbe_05c8acba_Wrapped.."), Some(Role::ReflectionSeed));
+        assert_eq!(role(b"..CS_DeferredFallbacksAlpha_SkyProbe_99ec4412_Wrapped.."), Some(Role::ReflectionSeed));
+        assert_eq!(role(b"..CS_DummyResolve_21a3730e_Wrapped.."), Some(Role::ReflectionSeed));
+        assert_eq!(role(b"..CS_FinalGather_0_1_1_0_a1d0fa7d_Wrapped.."), Some(Role::FinalGather));
+        assert_eq!(role(b"..CS_FinalGather_1_1_1_0_a1d0fa7d_Wrapped.."), Some(Role::FinalGather));
+        assert_eq!(role(b"..CS_SpatialFilter_Std_be0b86ce_Wrapped.."), Some(Role::SpatialFilter));
+        assert_eq!(role(b"..CS_SpatialFilter_be0b86ce_Wrapped.."), Some(Role::SpatialFilter));
+        assert_eq!(role(b"..CS_SpatialFilterAlpha_08e7839f_Wrapped.."), Some(Role::SpatialFilter));
+        assert_eq!(role(b"..CS_TemporalResolve2_Opaque_FrameStatistics_357e0818_Wrapped.."), Some(Role::SpecularTemporal));
+        assert_eq!(role(b"..CS_TemporalResolve2_Water_357e0818_Wrapped.."), Some(Role::SpecularTemporal));
+        assert_eq!(role(b"..CS_BilateralBlur_e877ef6e_Wrapped.."), Some(Role::SpecularBlur));
+        assert_eq!(role(b"..CS_BilateralBlurX_d546f0c3_Wrapped.."), None);
+        assert_eq!(role(b"..CS_BilateralBlurTilingClear_6ecbf883_Wrapped.."), None);
+        assert_eq!(role(b"..CS_UpdateHistory_e877ef6e_Wrapped.."), Some(Role::SpecularHistory));
+        assert_eq!(role(b"..CS_BilateralBlurAndUpdateHistory_e877ef6e_Wrapped.."), Some(Role::SpecularHistory));
     }
 
     /// The keep and raise as they act on the light, frame after frame, for
@@ -852,6 +1343,27 @@ mod tests {
         }
         // Where the title's light is above the estimate nothing changes.
         assert_eq!(settle(0.8, 0.6, &[1.0, 1.0], true), vec![1.0, 1.0]);
+    }
+
+    /// All compute shaders compile cleanly with the host FXC compiler even
+    /// when no graphics device is active.
+    #[test]
+    fn screen_reflection_shader_compiles() {
+        for (part, entry) in [
+            ("KEEP", s!("keep")),
+            ("KEEP", s!("mean")),
+            ("REFLECT", s!("limit_screen_reflection")),
+            ("REFLECT", s!("reflect_light")),
+            ("RAISE", s!("raise")),
+            ("CLEAR_U32", s!("clear_u32")),
+            ("CLEAR_F3", s!("clear_f3")),
+            ("CLEAR_F4", s!("clear_f4")),
+            ("SANITIZE", s!("sanitize_specular")),
+        ] {
+            let source = format!("#define {part}\n#define PX 160\n#define PY 90\n{SOURCE}");
+            crate::host::compile(&source, entry, s!("cs_5_1"))
+                .unwrap_or_else(|e| panic!("shader {part} failed to compile: {e}"));
+        }
     }
 
     /// The passes compile with the system's compiler and the host takes them.
