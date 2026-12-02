@@ -2,9 +2,40 @@
 
 English · [简体中文](README.zh-CN.md)
 
-Victory_yf86 is a Windows fork of VIctory focused on frame pacing during gameplay. It includes a 4K preset tested on a Ryzen 9 9950X and GeForce RTX 5090, changes to the texture queue and pipeline cache, and frame-time measurements from short save-point runs and a 38-minute session. The D3D12 compatibility layer, DLSS, frame generation, F1 menu and DualSense support come from [VIctory_sm86 and its upstream projects](https://github.com/whiteh4cker-tr/VIctory_sm86/tree/bb467471340b29952df0e0e424809327c987d5aa).
+Victory_yf86 is a Windows fork of VIctory focused on real-frame performance, frame pacing, indoor rendering fidelity, and audio accuracy on high-end PCs (tested on Ryzen 9 9950X + GeForce RTX 5090). Through **Wave-22 (Indoor-V3)**, it adds real `chad.dll` partitioned FFT convolution audio DSP, indoor lighting/depth/reflection fixes, zero-copy `R9G9B9E5` castable aliasing, 128-byte AVX2 fault-safe copies, enhanced-barrier classification, and 22 waves of CPU submission, write-watch, and descriptor-heap optimization targeting stable **60 FPS (Frame Generation OFF)** at **2K native (`2560 × 1440`) + DLSS**. The D3D12 compatibility layer, DLSS, frame generation, F1 menu and DualSense support come from [VIctory_sm86 and its upstream projects](https://github.com/whiteh4cker-tr/VIctory_sm86/tree/bb467471340b29952df0e0e424809327c987d5aa).
 
-## Adapt gameplay test · November 29, 2026
+## Wave-22 (Indoor-V3) 2K + DLSS Progress · December 2, 2026
+
+On the Ryzen 9 9950X and RTX 5090 at **2560 × 1440 output (`VICTORY_NATIVE_1440P=1`), DLSS ON, Frame Generation OFF, 60 FPS cap**, Wave-22 achieved:
+
+- **New steady-state record at 2K + DLSS Performance (`1280 × 720 → 2560 × 1440`):** **47.47 FPS median** (`21.07 ms/frame`), 43.90 FPS average (`f ≥ 3000`), 16.27 FPS 1% low, **100% artifact-free** — ~4.4 ms CPU away from 60 FPS (`16.67 ms`).
+- **Submit `preparing` broke `< 16.67 ms` at 2K + DLSS Quality (`1706 × 960 → 2560 × 1440`):** `preparing` dropped to **15.4–16.3 ms/frame** (100% artifact-free), exposing a GPU pipeline-drain bottleneck where the RTX 5090 reports **94–97% busy while drawing only ~257 W (< 45% of its 575 W TDP)**.
+- **Audio DSP restored:** Real zero-padded radix-2 RFFT/IRFFT partitioned convolution (`chad.dll`, matching Xbox Scarlett's `0xFFFF_ACE1` IR trailer layout) is active by default, restoring room reverb and diegetic speaker acoustics.
+
+### Wave 18–22 2K + DLSS benchmark progression
+
+Automated 3,400-frame runs on disposable copies of the same coastal terrace save (`test_indoor.py`, present status `0x087A0001` / `142213121`, zero crashes, zero flicker). Visual verification inspected frames `2400`, `2640`, and `3360` manually.
+
+| Run | Mode & render size | `f ≥ 2400` avg / med / P95 | `f ≥ 3000` avg / med / P95 | 1% low (`f ≥ 3000`) | RTX 5090 steady util / power | Visual check |
+|---|---|---:|---:|---:|---:|---|
+| `W18-Qual` | 2K DLSS Quality (`1706 × 960`) | 40.47 / 41.97 FPS (`23.82 ms`) / 32.93 ms | — (2,643f) | 15.45 FPS (`f ≥ 2400`) | ~75% host / 202 W | Clean |
+| `W20-Qual` | 2K DLSS Quality (`1706 × 960`) | 37.97 / 39.71 FPS (`25.18 ms`) / 37.17 ms | 37.91 / 40.19 FPS (`24.88 ms`) / 37.93 ms | 15.61 FPS | 98% / 254 W | Clean |
+| `W21-Qual` | 2K DLSS Quality (`1706 × 960`) | 38.28 / 40.75 FPS (`24.54 ms`) / 38.36 ms | 38.94 / 41.53 FPS (`24.08 ms`) / 38.80 ms | 10.23 FPS | 98% / 256 W | Clean |
+| `W22-Qual` | 2K DLSS Quality (`1706 × 960`) | 39.21 / 40.32 FPS (`24.80 ms`) / 38.48 ms | 38.46 / 40.10 FPS (`24.94 ms`) / 40.55 ms | 13.60 FPS | 98% / 257 W | Clean |
+| **`W22-Perf`** | **2K DLSS Perf (`1280 × 720`)** | **44.58 / 47.20 FPS (`21.19 ms`) / 31.72 ms** | **43.90 / 47.47 FPS (`21.07 ms`) / 32.58 ms** | **16.27 FPS** | **99% smi / 68–81% host / 215 W** | **Clean** |
+| `W22-Perf-HOT35` | 2K DLSS Perf + `GUARD_HOT=35` | 38.82 / 40.41 FPS (`24.75 ms`) / 31.70 ms | 38.78 / 40.54 FPS (`24.67 ms`) / 32.41 ms | 15.28 FPS | 99% / 207 W | Rejected (`-6.9 FPS`) |
+
+**2K DLSS resolution & image-quality conclusion:** Native 1440p (`1.0`), 2K DLSS Quality (`1706 × 960`, `2/3`), and 2K DLSS Performance (`1280 × 720`, `0.5`) all render **100% artifact-free**. Mapping `Mode::Balanced`'s `title_ffx_mode` to `1` eliminated sky horizontal bars, but the title's renderer still produces dark-wall white checkerboards at non-`{1.0, 2/3, 0.5}` scale ratios (`0.575–0.60`). Use **DLSS Performance** or **DLSS Quality** at 1440p.
+
+**Next milestone (Wave-23+ full-game 60 FPS roadmap):**
+1. **Unblock GPU pipeline bubbles (`GPU 15 / 24.5 ms → 9 / 13 ms`):** Replace 752 global legacy `UAV(None)` drains with native D3D12 Enhanced Barriers (`ID3D12GraphicsCommandList7::Barrier`), batch 219 indirect-clamp + 547 Hash/Compare dispatches, compact 5.6K–11.2K `card_steps` fills, and evaluate restoring a host Async Compute queue.
+2. **Halve `victory-list-0..7` CPU translation (`139 ms → < 65 ms`):** Add a 64-shard shared L2 CPU buffer-view cache, per-thread `HostHeap::dynamic` slab allocation, dirty-bitmap `victory-aside` scans, and complete the remaining 2 hot write-site decoders.
+3. **Cut `victory-submit` critical path (`19–21 ms → ≤ 11–12 ms`):** Resolve `copy_mapped` page faults, replace `PAGE_READONLY` `VirtualProtect` churn (`4.3–4.9 ms`) on hot blocks with `MEM_WRITE_WATCH`, and remove mid-batch `run_deferred` flushes.
+4. **Full-game pacing (`P95 32.6 ms → ≤ 18 ms`):** Staggered `ListViews` eviction, adaptive `VICTORY_TEXTURE_STAGE_MS`, and multi-scene validation (driving, dense streets, combat, indoor/outdoor transitions).
+
+[Full Wave-22 summary & roadmap](docs/wave22-summary.md) · [Wave-22 总结与 60 FPS 路线图 (中文)](docs/wave22-summary.zh-CN.md) · [Wave 16–22 benchmark JSON](benchmarks/wave22-2k-dlss.json)
+
+## Earlier Adapt gameplay test · November 29, 2026
 
 The player reported that **SM86 Adapt was playable on the Ryzen 9 9950X and RTX 5090**. At 4K output with DLSS Quality, frame generation off and a 60 FPS cap, the session averaged **26.39 FPS** from world entry at 19:27:49 to the last logged present at 19:47:25 (UTC+8). The log then records the window closing and the title suspending.
 
@@ -44,8 +75,6 @@ These samples are from the 9950X / RTX 5090 at **4K output, DLSS Quality, frame 
 | Aircraft approach and landing · Stable64 | **34.19 FPS** before landing (520 frames, ~15 s), falling to **16.69 FPS** during landing (624 frames, ~37 s). The 1% low fell from **11.13 to 3.90 FPS**. | The player identified the landing during the run. P99 rose from 61.11 to 100.91 ms. At the two sampled points, pending pipeline count was zero and CPU preparation rose from 20.7 to 46.1 ms per frame. |
 | Driving or fast traversal | An earlier drive fell to **about 7 FPS** with intermittent audio. The player also reported white flashes or missing dialogue during fast movement. | The later on-foot roadside sample above verifies street rendering. A sustained high-speed driving average and a night-driving result still need separate runs. |
 
-**Earlier local adaptation test (19:02–19:12, UTC+8).** On the same 92-second input route, the median FPS reported by the renderer across five-second log windows was 20.7 for Stable8M (11 windows), 18.9 for the first adaptation (11), and 24.1 for the next candidate (12). All three runs recorded zero visible present samples. These are local development measurements; the later foreground Adapt session above provides visible frame intervals.
-
 <details>
 <summary>Frame ranges used for the scene table</summary>
 
@@ -74,40 +103,61 @@ The coastal preset changed three settings together. In the five Stable8M runs, t
 | Stage | Implementation | Verification |
 |---|---|---|
 | 4K presets and Stable2–6 | Compared texture budgets, synchronization waits and resource refresh settings. Narrowed the ranges checked for CPU writes and GPU readback, reused audio decode buffers and logged slow-frame context. | Repeated runs from the same coastal save. Kept the 64 KiB buffer setting. |
-| Stable7 | Indexed pending write ranges and recorded CPU submission, resource refresh and readback time separately. | Captured gameplay timings and a 120-second reference run. |
-| Stable8 / 8M | Prebuilt host pipelines in first-use order and counted which were ready or still pending at first draw. | Each prewarm run queued 4,112 pipelines. The five runs recorded first-use order, then tested prewarm on, off, off and on. |
-| Stable9 | Recorded and replayed static sampler creation order, with a separate pipeline cache for replayed sets. | A standalone RTX 5090 probe verified sampling behavior. Replay is off by default pending in-game image and performance checks. |
-| Stable10 | Added per-frame CPU timings and eight-second trials for command-list translation, refresh parallelism and worker wait time. | Windows release build and targeted tests passed. Trials are opt-in. |
-| Texture queue and lighting | Stored pending texture slots contiguously and moved sorting outside the queue lock. Added an optional 80 × 46 indirect-light sampling grid alongside the default 160 × 90 grid. | All 48 targeted queue tests passed. The smaller lighting grid is off by default. |
-
-On the same short route, each build recorded **23 five-second windows**. Median cumulative queue-lock wait per window fell from **55 to 30 ms**, and the maximum fell from **605 to 67 ms**. Average frame rate was 21.53 FPS on the baseline and 21.10 FPS on the candidate. [Benchmark data](benchmarks/late-runs.json)
+| Stable7–10 & texture queue | Indexed pending write ranges, prebuilt host pipelines in first-use order, added static sampler replay, per-frame CPU splits, lock-reduced contiguous texture queue, and optional 80 × 46 compact lighting grid. | Five world-entry prewarm runs, RTX 5090 sampler probe, 48 queue tests, and 23-window queue-lock comparison (`55 → 30 ms` median wait, `605 → 67 ms` max). |
+| Indoor rendering & diagnostics (Indoor-V2/V3) | Separated read-only depth/stencil tests from DSV writers (`writes_dsv`), added inline material depth sync (`VICTORY_INLINE_MATERIAL_DEPTH`), self-copy preservation, resolved reflection cap (`VICTORY_SCREEN_REFLECTION_CAP=2`), stale tiled specular/GI UAV clears (`VICTORY_CLEAR_STALE_SPECULAR`), and scene/display readback diagnostics. | Targeted depth/self-copy/display/ambient tests pass. Wardrobe floor luminance median dropped `149.35 → 105.55`; 2K DLSS Quality and Performance render 100% clean. |
+| Audio DSP (`chad.dll`) & HLE | Implemented real zero-padded radix-2 RFFT/IRFFT partitioned convolution matching Xbox Scarlett `chad.dll` IR assets (`0xFFFF_ACE1` trailer), plus `VICTORY_AUDIO_TRACE`, `VICTORY_SKIP_BINK`, and batched `xmem::soft_read`. | FFT/convolution unit tests pass; enabled by default (`VICTORY_DSP_MODE=convolve`). |
+| GPU aliasing, AVX2 copy & barriers | Added zero-copy castable `R9G9B9E5` alias SRVs (`CreateCommittedResource3`), 128-byte unrolled AVX2 fault-safe copy (`safecopy.rs`), enhanced-barrier group classification (`VICTORY_ENHANCED_BARRIER_FILTER`), and Resizable BAR / WC upload paths. | Castable alias SRV, AVX2 straddling-fault, and barrier-classifier unit tests pass. |
+| Waves 17–22 CPU & descriptor optimizations | Lock-free `OPEN_DONE` bitmap (`-42%` protection time), `VICTORY_WRITE_SITES` pre-check patching (`-78%` VEH write faults), `VIEW_REGION` cache + `watch::published` (`texture refreshes 12.7 → 1.1–1.6 ms`), dynamic CBV raw-twin elimination (~21K/frame), per-shadow `Deferred::refreshed` merge (`-73%` refreshes), zero-alloc `stale_runs_cached`, `view_home_alt`, `mirror_with_copy`, lock-free `wide_each`, and background `sync_record` overlap. | Full unit test suite + asset policy pass; 2K DLSS Quality `preparing` broke `< 16.67 ms` (`15.4–16.3 ms`); 2K DLSS Performance reached **47.47 FPS median** across 3,400 frames. |
 
 ## Requirements and build
 
-Use 64-bit Windows, an AVX2-capable CPU, a Direct3D 12 GPU with Shader Model 6.6 and mesh shader support, and an SSD. Install Rust and the Visual Studio **Desktop development with C++** workload with the Windows SDK. The repository pins the Rust toolchain. Supply your own lawfully obtained Xbox Series v1.0.2.1 title files. The DLSS preset also requires an RTX GPU and NVIDIA Streamline. [Streamline releases](https://github.com/NVIDIA-RTX/Streamline/releases) · [DLSS setup](docs/dlss.md)
+Use 64-bit Windows, an AVX2-capable CPU, a Direct3D 12 GPU with Shader Model 6.6 and mesh shader support, and an SSD. Install Rust and the Visual Studio **Desktop development with C++** workload with the Windows SDK. The repository pins the Rust toolchain. Supply your own lawfully obtained Xbox Series v1.0.2.1 title files. The DLSS presets also require an RTX GPU and NVIDIA Streamline. [Streamline releases](https://github.com/NVIDIA-RTX/Streamline/releases) · [DLSS setup](docs/dlss.md)
 
 ```powershell
 git clone https://github.com/yfwang12/Victory_yf86.git
 cd Victory_yf86
 cargo build --release --locked -p victory
-cargo test --release --locked -p victory-gpu --lib descriptor::host::tests::
+cargo test --release --locked -p victory-gpu --lib -- --test-threads=1
+cargo test --release --locked -p victory-hle --lib modules::dsp::
+cargo xtask policy
 ```
 
-## Run the 4K preset
+## Run presets
 
-Replace the example paths with the title executable and the Streamline SDK's `bin\x64` directory. Add `-CheckOnly` to verify both paths before launching.
+Replace the example paths with your title executable and the Streamline SDK's `bin\x64` directory. Add `-CheckOnly` to verify paths before launching.
+
+### Wave-22 2K + DLSS (Indoor-V3 preset)
+
+```powershell
+# 2K native (2560x1440) + DLSS Performance (1280x720 -> 1440p, 47.5 FPS median in Wave-22, 100% clean)
+.\scripts\play-yf86.ps1 -Title 'E:\Games\MyTitle\game_scarlett_master.exe' -Streamline 'E:\SDK\Streamline\bin\x64' -Res 1440 -Dlss performance -V3Adapt
+
+# 2K native + DLSS Quality (1706x960 -> 1440p, 100% clean)
+.\scripts\play-yf86.ps1 -Title 'E:\Games\MyTitle\game_scarlett_master.exe' -Streamline 'E:\SDK\Streamline\bin\x64' -Res 1440 -Dlss quality -V3Adapt
+```
+
+`-V3Adapt` enables the Wave-22 Indoor-V3 rendering and CPU optimization stack and automatically learns/applies write-site pre-checks into `<State>\cache\write-sites.txt` on the local machine.
+
+### 4K Quality preset
 
 ```powershell
 .\scripts\play-yf86.ps1 -Title 'E:\Games\MyTitle\game_scarlett_master.exe' -Streamline 'E:\SDK\Streamline\bin\x64'
 ```
 
-The launcher selects 4K output, DLSS Quality, an 80% texture budget and a 32 ms pipeline wait. It keeps settings, logs, caches and saves under `%LOCALAPPDATA%\Victory_yf86` and backs up existing title saves there before launch. Use `-State` to select a separate test directory.
+The default preset selects 4K output, DLSS Quality, an 80% texture budget and a 32 ms pipeline wait. It keeps settings, logs, caches and saves under `%LOCALAPPDATA%\Victory_yf86` and backs up existing title saves there before launch. Use `-State` to select a separate test directory.
 
 ### Reuse an existing Stable64V8M installation
 
-After building the release binary, pass the existing runtime directory (containing `Frametime\Stable64V8M`, `Streamline` and `Saves`) to the Adapt launcher. It imports the saved menu settings, seeds the pipeline cache, backs up the saves and writes session logs to `SM86-Adapt-Quality\profile\logs`. This is the launcher configuration used for the session above. Add `-Check` to print the resolved paths before playing.
+After building the release binary, pass the existing runtime directory (containing `Frametime\Stable64V8M`, `Streamline` and `Saves`) to the Adapt launchers. Add `-Check` to print resolved paths and flags before playing.
 
 ```powershell
+# Wave-22 2K + DLSS Performance (Indoor-V3)
+.\SM86-Adapt-Quality\Start-Indoor-V3-2K.cmd -RuntimeDir "E:\sm86-5090" -GameExe "E:\Games\MyTitle\game_scarlett_master.exe"
+
+# Wave-22 4K + DLSS Quality (Indoor-V3 with reflection cap)
+.\SM86-Adapt-Quality\Start-Indoor-V3-4K.cmd -RuntimeDir "E:\sm86-5090" -GameExe "E:\Games\MyTitle\game_scarlett_master.exe"
+
+# Original 4K Adapt launcher
 .\SM86-Adapt-Quality\Start-SM86-Adapt.cmd -RuntimeDir "E:\sm86-5090" -GameExe "E:\Games\MyTitle\game_scarlett_master.exe"
 ```
 

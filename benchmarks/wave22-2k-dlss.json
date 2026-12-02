@@ -1,0 +1,372 @@
+{
+  "date": "2026-12-02",
+  "milestone": "Wave-22 (Indoor-V3)",
+  "hardware": {
+    "cpu": "AMD Ryzen 9 9950X (16C/32T, 2x8-core CCD)",
+    "gpu": "NVIDIA GeForce RTX 5090 (32 GB GDDR7, 575-600 W TDP, Resizable BAR)"
+  },
+  "settings": {
+    "console": "Series X",
+    "output": "2560x1440 (VICTORY_NATIVE_1440P=1)",
+    "frame_generation": false,
+    "fps_cap": 60,
+    "dsp_audio_convolution": "Convolve (default)"
+  },
+  "method": "Automated disposable-save runs on the same coastal terrace save (target 3400 frames) with GPU telemetry polled roughly every 2 seconds via nvidia-smi. Frame intervals are parsed from rendered present intervals (status 142213121 / DXGI_STATUS_OCCLUDED under the automated harness). Average FPS = 1000 / mean(ms), median FPS = 1000 / median(ms), 1% low = 1000 / mean(slowest ceil(N/100) intervals), P95/P99 use nearest-rank index. Visual verification inspected captured frames 2400, 2640, and 3360 manually.",
+  "runs": [
+    {
+      "id": "W16-Perf",
+      "run_dir": "run-20261201T090403951932Z",
+      "log_file": "play-20261201-090403-9624.log",
+      "log_sha256": "f0d5f10bcace911d1bd1cffeb619b5da2c2db38480aa838e201c51ccdf6538fb",
+      "output_resolution": "2560x1440",
+      "render_resolution": "1280x720",
+      "scale_ratio": "0.5",
+      "dlss_mode": "performance",
+      "title_ffx_mode": 3,
+      "max_logged_frame": 2624,
+      "present_statuses": [
+        142213121
+      ],
+      "frame_ge_2400": {
+        "intervals": 225,
+        "average_fps": 38.8,
+        "median_fps": 40.1,
+        "median_ms": 24.94,
+        "p95_ms": 34.48,
+        "p99_ms": 40.4,
+        "low_1pct_fps": 18.29
+      },
+      "frame_ge_3000": null,
+      "gpu_telemetry": {
+        "samples": 35,
+        "steady_median_util_pct": 99.0,
+        "steady_median_power_w": 188.7,
+        "peak_power_w": 212.4,
+        "peak_temp_c": 43.8
+      },
+      "visual_verification": "clean",
+      "notes": "Wave-16 2K DLSS Performance baseline; 100% artifact-free visual reference"
+    },
+    {
+      "id": "W16-Native1440",
+      "run_dir": "run-20261201T094522950147Z",
+      "log_file": "play-20261201-094522-17872.log",
+      "log_sha256": "fdf472053c2584dabec38bda52f19f7033c42c682cb28ef387042aab5d9c1ab1",
+      "output_resolution": "2560x1440",
+      "render_resolution": "2560x1440",
+      "scale_ratio": "1.0",
+      "dlss_mode": "off",
+      "title_ffx_mode": null,
+      "max_logged_frame": 2704,
+      "present_statuses": [
+        142213121
+      ],
+      "frame_ge_2400": {
+        "intervals": 305,
+        "average_fps": 40.46,
+        "median_fps": 41.84,
+        "median_ms": 23.9,
+        "p95_ms": 35.39,
+        "p99_ms": 58.27,
+        "low_1pct_fps": 15.94
+      },
+      "frame_ge_3000": null,
+      "gpu_telemetry": {
+        "samples": 32,
+        "steady_median_util_pct": 99.0,
+        "steady_median_power_w": 227.9,
+        "peak_power_w": 265.7,
+        "peak_temp_c": 45.1
+      },
+      "visual_verification": "clean",
+      "notes": "Wave-16 Native 1440p (DLSS OFF); 100% artifact-free visual reference"
+    },
+    {
+      "id": "W18-Bal",
+      "run_dir": "run-20261201T135604328271Z",
+      "log_file": "play-20261201-135604-12780.log",
+      "log_sha256": "ca5301f52378d5a3b35684dbddc4d914bcbd9959ad222df5ddf9070d286c13aa",
+      "output_resolution": "2560x1440",
+      "render_resolution": "1485x835",
+      "scale_ratio": "0.5802",
+      "dlss_mode": "balanced",
+      "title_ffx_mode": 2,
+      "max_logged_frame": 3595,
+      "present_statuses": [
+        142213121
+      ],
+      "frame_ge_2400": {
+        "intervals": 1196,
+        "average_fps": 39.55,
+        "median_fps": 41.4,
+        "median_ms": 24.15,
+        "p95_ms": 34.78,
+        "p99_ms": 56.8,
+        "low_1pct_fps": 14.88
+      },
+      "frame_ge_3000": {
+        "intervals": 596,
+        "average_fps": 39.42,
+        "median_fps": 41.76,
+        "median_ms": 23.94,
+        "p95_ms": 36.24,
+        "p99_ms": 57.48,
+        "low_1pct_fps": 14.24
+      },
+      "gpu_telemetry": {
+        "samples": 46,
+        "steady_median_util_pct": 99.0,
+        "steady_median_power_w": 212.8,
+        "peak_power_w": 216.8,
+        "peak_temp_c": 44.2
+      },
+      "visual_verification": "white_checkerboard_and_sky_bars",
+      "notes": "Wave-18 2K DLSS Balanced (exact Streamline optimal, ffx_mode=2); confirmed white checkerboard blocks and sky horizontal bars"
+    },
+    {
+      "id": "W18-Qual",
+      "run_dir": "run-20261201T135859289147Z",
+      "log_file": "play-20261201-135859-13648.log",
+      "log_sha256": "e15c2ad515d034e3892a5c40b6434c74da15c5d4d710b1f8353fa6162c3df0a2",
+      "output_resolution": "2560x1440",
+      "render_resolution": "1706x960",
+      "scale_ratio": "2/3",
+      "dlss_mode": "quality",
+      "title_ffx_mode": 1,
+      "max_logged_frame": 2643,
+      "present_statuses": [
+        142213121
+      ],
+      "frame_ge_2400": {
+        "intervals": 244,
+        "average_fps": 40.47,
+        "median_fps": 41.97,
+        "median_ms": 23.82,
+        "p95_ms": 32.93,
+        "p99_ms": 58.79,
+        "low_1pct_fps": 15.45
+      },
+      "frame_ge_3000": null,
+      "gpu_telemetry": {
+        "samples": 34,
+        "steady_median_util_pct": 99.0,
+        "steady_median_power_w": 202.1,
+        "peak_power_w": 220.3,
+        "peak_temp_c": 43.5
+      },
+      "visual_verification": "clean",
+      "notes": "Wave-18 2K DLSS Quality; 100% artifact-free, bind_tables 79.4 ms, preparing 21.5 ms"
+    },
+    {
+      "id": "W20-Qual",
+      "run_dir": "run-20261201T190302965308Z",
+      "log_file": "play-20261201-190303-7312.log",
+      "log_sha256": "efbb0c380aed952947c58e0600a4c312813186301b8cabee143908d643fa0b19",
+      "output_resolution": "2560x1440",
+      "render_resolution": "1706x960",
+      "scale_ratio": "2/3",
+      "dlss_mode": "quality",
+      "title_ffx_mode": 1,
+      "max_logged_frame": 3615,
+      "present_statuses": [
+        142213121
+      ],
+      "frame_ge_2400": {
+        "intervals": 1216,
+        "average_fps": 37.97,
+        "median_fps": 39.71,
+        "median_ms": 25.18,
+        "p95_ms": 37.17,
+        "p99_ms": 56.84,
+        "low_1pct_fps": 15.37
+      },
+      "frame_ge_3000": {
+        "intervals": 616,
+        "average_fps": 37.91,
+        "median_fps": 40.19,
+        "median_ms": 24.88,
+        "p95_ms": 37.93,
+        "p99_ms": 61.27,
+        "low_1pct_fps": 15.61
+      },
+      "gpu_telemetry": {
+        "samples": 46,
+        "steady_median_util_pct": 98.0,
+        "steady_median_power_w": 254.4,
+        "peak_power_w": 259.4,
+        "peak_temp_c": 49.9
+      },
+      "visual_verification": "clean",
+      "notes": "Wave-20 2K DLSS Quality; exposed 12.7 ms soft-view VirtualQuery regression in texture refreshes"
+    },
+    {
+      "id": "W21-Qual",
+      "run_dir": "run-20261201T191735603495Z",
+      "log_file": "play-20261201-191735-17984.log",
+      "log_sha256": "ed7ac4969f68de889e5baf1fc6ca73cc0c957412403a628c423462e072bb0f5e",
+      "output_resolution": "2560x1440",
+      "render_resolution": "1706x960",
+      "scale_ratio": "2/3",
+      "dlss_mode": "quality",
+      "title_ffx_mode": 1,
+      "max_logged_frame": 3627,
+      "present_statuses": [
+        142213121
+      ],
+      "frame_ge_2400": {
+        "intervals": 1228,
+        "average_fps": 38.28,
+        "median_fps": 40.75,
+        "median_ms": 24.54,
+        "p95_ms": 38.36,
+        "p99_ms": 59.38,
+        "low_1pct_fps": 9.99
+      },
+      "frame_ge_3000": {
+        "intervals": 628,
+        "average_fps": 38.94,
+        "median_fps": 41.53,
+        "median_ms": 24.08,
+        "p95_ms": 38.8,
+        "p99_ms": 59.29,
+        "low_1pct_fps": 10.23
+      },
+      "gpu_telemetry": {
+        "samples": 45,
+        "steady_median_util_pct": 98.0,
+        "steady_median_power_w": 255.7,
+        "peak_power_w": 261.6,
+        "peak_temp_c": 51.3
+      },
+      "visual_verification": "clean",
+      "notes": "Wave-21 2K DLSS Quality; VIEW_REGION cache + watch::published cut texture refreshes 12.7 -> 1.4 ms; dynamic CBV raw-twin SRV eliminated"
+    },
+    {
+      "id": "W22-Qual",
+      "run_dir": "run-20261201T193134432291Z",
+      "log_file": "play-20261201-193134-10656.log",
+      "log_sha256": "5c9179e86e041bbfc6858b2fe6a54d6ad1903500a8761bfae49dcc3c565dde76",
+      "output_resolution": "2560x1440",
+      "render_resolution": "1706x960",
+      "scale_ratio": "2/3",
+      "dlss_mode": "quality",
+      "title_ffx_mode": 1,
+      "max_logged_frame": 3648,
+      "present_statuses": [
+        142213121
+      ],
+      "frame_ge_2400": {
+        "intervals": 1249,
+        "average_fps": 39.21,
+        "median_fps": 40.32,
+        "median_ms": 24.8,
+        "p95_ms": 38.48,
+        "p99_ms": 64.5,
+        "low_1pct_fps": 14.1
+      },
+      "frame_ge_3000": {
+        "intervals": 649,
+        "average_fps": 38.46,
+        "median_fps": 40.1,
+        "median_ms": 24.94,
+        "p95_ms": 40.55,
+        "p99_ms": 67.55,
+        "low_1pct_fps": 13.6
+      },
+      "gpu_telemetry": {
+        "samples": 45,
+        "steady_median_util_pct": 98.0,
+        "steady_median_power_w": 257.5,
+        "peak_power_w": 261.8,
+        "peak_temp_c": 48.3
+      },
+      "visual_verification": "clean",
+      "notes": "Wave-22 2K DLSS Quality; submit preparing dropped to 15.4-16.3 ms (<16.67 ms) for the first time, exposing GPU pipeline-drain bottleneck (94-97% busy at ~257 W)"
+    },
+    {
+      "id": "W22-Perf",
+      "run_dir": "run-20261201T193350388224Z",
+      "log_file": "play-20261201-193350-6228.log",
+      "log_sha256": "262989e7da86a75c5a3763eb63579cf682f48624a80ee9c85231c37fcc0b1768",
+      "output_resolution": "2560x1440",
+      "render_resolution": "1280x720",
+      "scale_ratio": "0.5",
+      "dlss_mode": "performance",
+      "title_ffx_mode": 3,
+      "max_logged_frame": 3614,
+      "present_statuses": [
+        142213121
+      ],
+      "frame_ge_2400": {
+        "intervals": 1215,
+        "average_fps": 44.58,
+        "median_fps": 47.2,
+        "median_ms": 21.19,
+        "p95_ms": 31.72,
+        "p99_ms": 53.95,
+        "low_1pct_fps": 16.27
+      },
+      "frame_ge_3000": {
+        "intervals": 615,
+        "average_fps": 43.9,
+        "median_fps": 47.47,
+        "median_ms": 21.07,
+        "p95_ms": 32.58,
+        "p99_ms": 54.3,
+        "low_1pct_fps": 16.27
+      },
+      "gpu_telemetry": {
+        "samples": 42,
+        "steady_median_util_pct": 99.0,
+        "steady_median_power_w": 215.3,
+        "peak_power_w": 259.4,
+        "peak_temp_c": 49.0
+      },
+      "visual_verification": "clean",
+      "notes": "Wave-22 2K DLSS Performance; new record 47.47 FPS median (21.07 ms) at f>=3000, 100% artifact-free, ~4.4 ms CPU away from 60 FPS"
+    },
+    {
+      "id": "W22-Perf-HOT35",
+      "run_dir": "run-20261201T193635793424Z",
+      "log_file": "play-20261201-193635-23888.log",
+      "log_sha256": "281126644f413cb89a65e1df254166b8f7a5d26f2e0ebee17910526119e34bf3",
+      "output_resolution": "2560x1440",
+      "render_resolution": "1280x720",
+      "scale_ratio": "0.5",
+      "dlss_mode": "performance",
+      "title_ffx_mode": 3,
+      "max_logged_frame": 3593,
+      "present_statuses": [
+        142213121
+      ],
+      "frame_ge_2400": {
+        "intervals": 1194,
+        "average_fps": 38.82,
+        "median_fps": 40.41,
+        "median_ms": 24.75,
+        "p95_ms": 31.7,
+        "p99_ms": 57.67,
+        "low_1pct_fps": 15.14
+      },
+      "frame_ge_3000": {
+        "intervals": 594,
+        "average_fps": 38.78,
+        "median_fps": 40.54,
+        "median_ms": 24.67,
+        "p95_ms": 32.41,
+        "p99_ms": 58.6,
+        "low_1pct_fps": 15.28
+      },
+      "gpu_telemetry": {
+        "samples": 44,
+        "steady_median_util_pct": 99.0,
+        "steady_median_power_w": 207.5,
+        "peak_power_w": 212.5,
+        "peak_temp_c": 43.1
+      },
+      "visual_verification": "clean_config_rejected",
+      "notes": "Wave-22 2K DLSS Performance + VICTORY_GUARD_HOT=35; disproved config (-6.9 FPS regression: copies 58 -> 101 MB, TEX 1.6 -> 9.1 ms)"
+    }
+  ]
+}

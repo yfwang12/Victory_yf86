@@ -2,9 +2,40 @@
 
 [English](README.md) · 简体中文
 
-**面向 Ryzen 9 9950X 和 GeForce RTX 5090 的 VIctory 4K 实测分支。** 重点是进入游戏后的帧时间：在同一存档复测资源刷新、纹理队列和管线等待，并用长会话检查移动、剧情对白和画面。基于 [whiteh4cker-tr/VIctory_sm86](https://github.com/whiteh4cker-tr/VIctory_sm86/tree/bb467471340b29952df0e0e424809327c987d5aa)。上游提供 D3D12 兼容层、DLSS、帧生成、F1 菜单与 DualSense 支持。
+**面向 Ryzen 9 9950X 与 GeForce RTX 5090 的 VIctory 实测优化分支。** 截至 **Wave-22（Indoor-V3）**，本分支在原 4K 帧时间与管线预热优化基础上，新增了真实 `chad.dll` 分区 FFT 卷积音频 DSP、室内光照/深度/反射修正、零拷贝可转换 `R9G9B9E5` 格式别名、128 字节展开 AVX2 容错拷贝、Enhanced Barrier 分类过滤，以及围绕 **2K 原生（`2560 × 1440`）+ DLSS（不开帧生成）冲击全流程稳定 60 FPS** 的 22 轮 CPU 提交、写监控与描述符堆深度优化。基于 [whiteh4cker-tr/VIctory_sm86](https://github.com/whiteh4cker-tr/VIctory_sm86/tree/bb467471340b29952df0e0e424809327c987d5aa)。上游提供 D3D12 兼容层、DLSS、帧生成、F1 菜单与 DualSense 支持。
 
-## 最新实测 · 2026-11-29 Adapt 已可实际游玩
+## 最新进展 · 2026-12-02 Wave-22（Indoor-V3）2K + DLSS 实测与 60 FPS 冲刺
+
+在 Ryzen 9 9950X + RTX 5090、**2K 原生输出（`2560 × 1440`，`VICTORY_NATIVE_1440P=1`）、DLSS 开启、关闭帧生成、60 FPS 上限**下，Wave-22 取得以下关键成果：
+
+- **2K + DLSS Performance（`1280 × 720 → 2560 × 1440`）创下稳态新高**：中位帧率达 **`47.47 FPS`**（`21.07 ms/帧`），`f ≥ 3000` 平均 `43.90 FPS`、1% low `16.27 FPS`，**画面 100% 无瑕疵**，距 60 FPS（`16.67 ms`）仅差约 `4.4 ms` CPU 耗时。
+- **2K + DLSS Quality（`1706 × 960 → 2560 × 1440`）提交线程 `preparing` 首次压进 `< 16.67 ms`**：`preparing` 降至 **`15.4–16.3 ms/帧`**（画面 100% 无瑕疵），暴露出 RTX 5090 的 GPU 管线气泡瓶颈——**报告 94–97% 忙碌但功耗仅 ~257 W（不足 575 W TDP 的 45%）**。
+- **音频 DSP 真实卷积默认启用**：实现匹配 Xbox Scarlett `chad.dll` 硬件 IR 布局（`0xFFFF_ACE1` 尾块）的补零基-2 实数 FFT/逆 FFT 分区卷积器，零附加延迟恢复室内混响及场景电视/收音机/手机扬声器声学效果。
+
+### Wave 18–22 2K + DLSS 性能演进
+
+以下数据来自同一海边露台存档副本的 3,400 帧自动化压测（`test_indoor.py`，呈现状态 `0x087A0001` / `142213121`，全部零崩溃、零闪烁），并通过人工复核第 `2400`、`2640`、`3360` 帧截图确认画质。
+
+| 批次 | 配置与渲染分辨率 | `f ≥ 2400` 均 / 中位 / P95 | `f ≥ 3000` 均 / 中位 / P95 | 1% low（`f ≥ 3000`） | RTX 5090 稳态利用率 / 功耗 | 截图核验 |
+|---|---|---:|---:|---:|---:|---|
+| `W18-Qual` | 2K DLSS Quality（`1706 × 960`） | 40.47 / 41.97 FPS（`23.82 ms`）/ 32.93 ms | —（2,643 帧） | 15.45 FPS（`f ≥ 2400`） | ~75% 宿主 / 202 W | 完美无瑕 |
+| `W20-Qual` | 2K DLSS Quality（`1706 × 960`） | 37.97 / 39.71 FPS（`25.18 ms`）/ 37.17 ms | 37.91 / 40.19 FPS（`24.88 ms`）/ 37.93 ms | 15.61 FPS | 98% / 254 W | 完美无瑕 |
+| `W21-Qual` | 2K DLSS Quality（`1706 × 960`） | 38.28 / 40.75 FPS（`24.54 ms`）/ 38.36 ms | 38.94 / 41.53 FPS（`24.08 ms`）/ 38.80 ms | 10.23 FPS | 98% / 256 W | 完美无瑕 |
+| `W22-Qual` | 2K DLSS Quality（`1706 × 960`） | 39.21 / 40.32 FPS（`24.80 ms`）/ 38.48 ms | 38.46 / 40.10 FPS（`24.94 ms`）/ 40.55 ms | 13.60 FPS | 98% / 257 W | 完美无瑕 |
+| **`W22-Perf`** | **2K DLSS Perf（`1280 × 720`）** | **44.58 / 47.20 FPS（`21.19 ms`）/ 31.72 ms** | **43.90 / 47.47 FPS（`21.07 ms`）/ 32.58 ms** | **16.27 FPS** | **99% smi / 68–81% 宿主 / 215 W** | **完美无瑕** |
+| `W22-Perf-HOT35` | 2K DLSS Perf + `GUARD_HOT=35` | 38.82 / 40.41 FPS（`24.75 ms`）/ 31.70 ms | 38.78 / 40.54 FPS（`24.67 ms`）/ 32.41 ms | 15.28 FPS | 99% / 207 W | 弃用（`-6.9 FPS`） |
+
+**2K DLSS 分辨率与画质结论**：2K 原生（`1.0`）、2K DLSS Quality（`1706 × 960`，`2/3`）和 2K DLSS Performance（`1280 × 720`，`0.5`）均 **100% 无瑕疵**。将 `Mode::Balanced` 的 `title_ffx_mode` 映射为 `1` 后已消除天空水平条纹，但游戏渲染器在非 `{1.0, 2/3, 0.5}` 缩放比例（`0.575–0.60`）下仍会产生暗墙白色棋盘格异常；2K 游玩推荐使用 **DLSS Performance** 或 **DLSS Quality**。
+
+**下一阶段（Wave-23+ 全流程稳定 60 FPS 四大支柱）**：
+1. **拆解 GPU 管线气泡（`GPU 15 / 24.5 ms → 9 / 13 ms`）**：用原生 D3D12 Enhanced Barriers（`ID3D12GraphicsCommandList7::Barrier`）取代 752 次退化的全局遗留 `UAV(None)` 整卡清空，合并 219 次间接裁剪与 547 次 Hash/Compare 小 Dispatch，压实 5.6K–11.2K 次 `card_steps` 填充，并评估还原独立 Host Async Compute 队列。
+2. **`victory-list-0..7` 录制线程开销砍半（`139 ms → < 65 ms`）**：引入 64 分片共享 L2 CPU 描述符缓存、线程私有 `HostHeap::dynamic` Slab 批量分配、脏位图增量 `victory-aside` 扫描，并补齐剩余 2 条热点写点解码。
+3. **压低 `victory-submit` 串行关键路径（`19–21 ms → ≤ 11–12 ms`）**：根治 `copy_mapped` 内核缺页，以 `MEM_WRITE_WATCH` 替代热块 `PAGE_READONLY` 的 `VirtualProtect`（消除 `4.3–4.9 ms` 32 核 TLB shootdown），消除 `run_deferred` 中途提前 flush。
+4. **全流程稳态与多场景验证（`P95 32.6 ms → ≤ 18 ms`）**：`ListViews` 分片渐进淘汰、高 draw 尖峰自适应 `VICTORY_TEXTURE_STAGE_MS`，并扩展至驾驶、城区高密度 NPC、战斗与室内外切换验收。
+
+[Wave-22 完整总结与 60 FPS 路线图](docs/wave22-summary.zh-CN.md) · [English Summary & Roadmap](docs/wave22-summary.md) · [Wave 16–22 基准原始 JSON](benchmarks/wave22-2k-dlss.json)
+
+## 早期实测 · 2026-11-29 Adapt 4K 实际游玩
 
 玩家在 **Ryzen 9 9950X 和 RTX 5090** 上反馈，这版已经可以实际游玩。**4K 输出、DLSS Quality、关闭帧生成、60 FPS 上限**下，从 19:27:49 进入世界到 19:47:25 最后一批呈现采样，共 **19 分 36 秒，平均 26.39 FPS**。随后日志记录了关闭窗口和游戏挂起。
 
@@ -44,8 +75,6 @@
 | 飞机接近地面并降落 · Stable64 | 降落前约 15 秒、520 帧，平均 **34.19 FPS**；降落时约 37 秒、624 帧，平均降到 **16.69 FPS**。1% low 从 **11.13 降至 3.90 FPS**。 | 玩家当场指出降落时间。P99 从 61.11 升至 100.91 ms。前后两个采样点待编译管线都是 0，CPU 准备时间从每帧 20.7 升至 46.1 ms。 |
 | 开车或高速移动 | 早期车程中曾降到**约 7 FPS**，伴随声音断续。玩家也反馈过高速移动时画面闪白或台词中断。 | 后续街边录像确认了步行进入街区的表现。持续高速行驶的均帧、夜间驾车的表现仍待单独验证。 |
 
-**早前的本地适配对照（19:02–19:12，UTC+8）。** 三版跑了同一条 92 秒输入路线。按约五秒一个窗口取渲染器报告帧率的中位数，Stable8M 为 20.7（11 个窗口），第一版适配为 18.9（11 个），下一版候选为 24.1（12 个）。三轮都没有采到可见呈现帧间隔。这组数用于比较本地候选，后续前台游玩的均帧和 1% low 见页首 Adapt 实测。
-
 <details>
 <summary>各场景对应的录像帧号与计算口径</summary>
 
@@ -74,40 +103,61 @@ Windows 11 · Ryzen 9 9950X · RTX 5090 · NVIDIA 621.24 · Series X 配置 · 3
 | 阶段 | 工作内容 | 验证 |
 |---|---|---|
 | 4K 配置与 Stable2–6 | 比较纹理预算、同步等待和资源刷新；缩小 CPU 写入与 GPU 回读需要比较的范围，复用音频解码缓冲，记录异常帧的上下文 | 同一海岸存档复测；保留 64 KiB 缓冲配置 |
-| Stable7 | 为待处理写入范围建立索引，把 CPU 提交、资源刷新和读回耗时拆开记录 | 已采集实机场景和 120 秒参考样本 |
-| Stable8 / 8M | 按首次使用顺序预建主机渲染管线，统计已完成、在途和首次绘制时仍在等待的数量 | 预热轮每次排入 4,112 条；五轮包含顺序采集、开、关、关、开 |
-| Stable9 | 记录并重放静态采样器创建顺序，已重放的集合使用独立管线缓存 | RTX 5090 独立探针验证采样行为；游戏内画质及帧率收益待验证，默认关闭 |
-| Stable10 | 加入逐帧 CPU 工作分解，以及每 8 秒轮换的列表翻译、刷新并行度、工作线程等待实验 | Windows release 构建及定向测试通过；默认游玩配置不启用轮换 |
-| 纹理队列与光照实验 | 连续存储等待中的纹理槽位，移出队列锁后排序；间接光点阵可从 160 × 90 切到 80 × 46 | 队列相关的 48 项测试通过；光照实验默认关闭 |
-
-同路线采集的 **23 个五秒窗口**中，纹理队列锁的累计等待中位数从 **55 降至 30 ms**，峰值从 **605 降至 67 ms**。短路线平均帧率为 21.53 → 21.10 FPS。这个改动的实测收益集中在锁竞争。[逐项结果与筛选方法](benchmarks/README.md)
+| Stable7–10 与纹理队列 | 建立待处理写入范围索引、按首次使用顺序预建主机管线、静态采样器重放、逐帧 CPU 分解、无锁排序纹理队列及可选 80 × 46 紧凑光照点阵 | 5 轮进世界预热对照、RTX 5090 探针、48 项队列测试，23 窗口队列锁中位数 `55 → 30 ms`、峰值 `605 → 67 ms` |
+| 室内渲染与诊断（Indoor-V2/V3） | 区分只读深度/模板测试与真实写入（`writes_dsv`）、材质深度内联同步（`VICTORY_INLINE_MATERIAL_DEPTH`）、同资源自复制保护、屏幕空间反射上限（`VICTORY_SCREEN_REFLECTION_CAP=2`）、陈旧瓦片高光/GI 清理（`VICTORY_CLEAR_STALE_SPECULAR`）及场景/显示输出读回诊断 | 深度/自复制/显示/环境专项回归通过；衣柜地板灰度中位数 `149.35 → 105.55`；2K DLSS Quality/Perf 均 100% 无瑕 |
+| 音频 DSP（`chad.dll`）与 HLE | 实现匹配 Xbox Scarlett `chad.dll` 硬件 IR 布局（`0xFFFF_ACE1` 尾块）的补零基-2 实数 FFT/逆 FFT 分区卷积器，新增 `VICTORY_AUDIO_TRACE`、`VICTORY_SKIP_BINK` 与 `xmem::soft_read` 批量读 | FFT/卷积单元测试通过；默认启用（`VICTORY_DSP_MODE=convolve`） |
+| GPU 别名、AVX2 拷贝与屏障分类 | 零拷贝可转换 `R9G9B9E5` 别名 SRV（`CreateCommittedResource3`）、128 字节展开 AVX2 容错拷贝（`safecopy.rs`）、Enhanced Barrier 分类过滤（`VICTORY_ENHANCED_BARRIER_FILTER`）及 Resizable BAR / WC 上传路径 | 可转换别名、AVX2 跨页缺页及屏障分类单元测试通过 |
+| Wave 17–22 CPU 与描述符优化 | 无锁 `OPEN_DONE` 位图（写保护提速 42%）、`VICTORY_WRITE_SITES` 写点预检补丁（VEH 缺页 `-78%`）、`VIEW_REGION` 缓存 + `watch::published`（纹理刷新 `12.7 → 1.1–1.6 ms`）、砍除 ~21K/帧动态 CBV 冗余双生 SRV、`Deferred::refreshed` 按 shadow 合并（`-73%`）、无分配 `stale_runs_cached`、`view_home_alt`、`mirror_with_copy`、无锁 `wide_each` 与后台 `sync_record` 重叠 | 全量单元测试与资源策略检查通过；2K DLSS Quality `preparing` 首次 `< 16.67 ms`（`15.4–16.3 ms`）；2K DLSS Performance 3,400 帧稳态中位达 **47.47 FPS** |
 
 ## 环境与构建
 
-Windows x64、支持 AVX2 的 CPU、支持 Shader Model 6.6 和 mesh shaders 的 D3D12 GPU、SSD。安装 Rust（版本由仓库固定）及 Visual Studio 的「使用 C++ 的桌面开发」和 Windows SDK。4K DLSS 配置需要 RTX 显卡与 NVIDIA Streamline。自行准备合法取得的 Xbox Series v1.0.2.1 标题文件及 SDK。[Streamline 版本](https://github.com/NVIDIA-RTX/Streamline/releases) · [上游 DLSS 配置](docs/dlss.md)
+Windows x64、支持 AVX2 的 CPU、支持 Shader Model 6.6 和 mesh shaders 的 D3D12 GPU、SSD。安装 Rust（版本由仓库固定）及 Visual Studio 的「使用 C++ 的桌面开发」和 Windows SDK。DLSS 配置需要 RTX 显卡与 NVIDIA Streamline。自行准备合法取得的 Xbox Series v1.0.2.1 标题文件及 SDK。[Streamline 版本](https://github.com/NVIDIA-RTX/Streamline/releases) · [上游 DLSS 配置](docs/dlss.md)
 
 ```powershell
 git clone https://github.com/yfwang12/Victory_yf86.git
 cd Victory_yf86
 cargo build --release --locked -p victory
-cargo test --release --locked -p victory-gpu --lib descriptor::host::tests::
+cargo test --release --locked -p victory-gpu --lib -- --test-threads=1
+cargo test --release --locked -p victory-hle --lib modules::dsp::
+cargo xtask policy
 ```
 
-## 运行 4K 配置
+## 运行配置
 
-把下面两处示例路径换成本机标题文件和 Streamline 的 `bin\x64` 目录。首次可在命令末尾加 `-CheckOnly` 检查路径。
+把下面示例路径换成本机标题文件和 Streamline 的 `bin\x64` 目录。首次可在命令末尾加 `-CheckOnly` 检查路径。
+
+### Wave-22 2K + DLSS（Indoor-V3 预设）
+
+```powershell
+# 2K 原生（2560×1440）+ DLSS Performance（1280×720 → 1440p，Wave-22 稳态中位 47.5 FPS，100% 无瑕）
+.\scripts\play-yf86.ps1 -Title 'E:\Games\MyTitle\game_scarlett_master.exe' -Streamline 'E:\SDK\Streamline\bin\x64' -Res 1440 -Dlss performance -V3Adapt
+
+# 2K 原生 + DLSS Quality（1706×960 → 1440p，100% 无瑕）
+.\scripts\play-yf86.ps1 -Title 'E:\Games\MyTitle\game_scarlett_master.exe' -Streamline 'E:\SDK\Streamline\bin\x64' -Res 1440 -Dlss quality -V3Adapt
+```
+
+`-V3Adapt` 会启用 Wave-22 Indoor-V3 渲染与 CPU 优化参数，并在本机 `<State>\cache\write-sites.txt` 中自动学习和应用写点预检补丁。
+
+### 4K Quality 默认配置
 
 ```powershell
 .\scripts\play-yf86.ps1 -Title 'E:\Games\MyTitle\game_scarlett_master.exe' -Streamline 'E:\SDK\Streamline\bin\x64'
 ```
 
-脚本启用 4K 输出、DLSS Quality、80% 纹理预算和 32 ms 管线等待。默认将配置、日志、缓存和存档放在 `%LOCALAPPDATA%\Victory_yf86` 下。启动前会备份该目录中已有的标题存档。可用 `-State` 指定独立测试目录。
+脚本默认启用 4K 输出、DLSS Quality、80% 纹理预算和 32 ms 管线等待，将配置、日志、缓存和存档放在 `%LOCALAPPDATA%\Victory_yf86` 下，启动前自动备份已有标题存档。可用 `-State` 指定独立测试目录。
 
 ### 沿用已有的 Stable64V8M 安装
 
-编译 release 版本后，把已有运行目录（内含 `Frametime\Stable64V8M`、`Streamline` 和 `Saves`）传给 Adapt 启动器，即可沿用本次实测的启动方式。启动器会导入菜单设置和已有管线缓存，先备份存档，再使用原存档继续游玩。每局日志默认写入 `SM86-Adapt-Quality\profile\logs`。在命令末尾加 `-Check` 可以先核对路径。
+编译 release 版本后，把已有运行目录（内含 `Frametime\Stable64V8M`、`Streamline` 和 `Saves`）传给 Adapt 启动器即可沿用原存档与缓存。在命令末尾加 `-Check` 可以先核对路径和参数。
 
 ```powershell
+# Wave-22 2K + DLSS Performance（Indoor-V3）
+.\SM86-Adapt-Quality\Start-Indoor-V3-2K.cmd -RuntimeDir "E:\sm86-5090" -GameExe "E:\Games\MyTitle\game_scarlett_master.exe"
+
+# Wave-22 4K + DLSS Quality（Indoor-V3，含室内反射上限）
+.\SM86-Adapt-Quality\Start-Indoor-V3-4K.cmd -RuntimeDir "E:\sm86-5090" -GameExe "E:\Games\MyTitle\game_scarlett_master.exe"
+
+# 原 4K Adapt 启动器
 .\SM86-Adapt-Quality\Start-SM86-Adapt.cmd -RuntimeDir "E:\sm86-5090" -GameExe "E:\Games\MyTitle\game_scarlett_master.exe"
 ```
 

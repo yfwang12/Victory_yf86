@@ -29,3 +29,7 @@
 | 1,413 s | 30,993 | 21.93 | 7.29 | 101.2 ms | 711.6 ms | 3 | 0 |
 
 [late-runs.json](late-runs.json) 中的两个统计窗口分别从进入世界后第 32 秒和第 100 秒开始，包含满足可见条件的所有帧，与上面的 3D 子集口径不同。路线秒数是测试脚本设定的上限。P99 取帧间隔的第 99 百分位；1% low 取最慢 1% 帧间隔的均值再换算为 FPS。文件只包含测量值和配置。
+
+## Wave 16–22 2K + DLSS 演进测试（2026-12-01 至 2026-12-02）
+
+[wave22-2k-dlss.json](wave22-2k-dlss.json) 记录 Ryzen 9 9950X + RTX 5090 在 2K 原生输出（`2560 × 1440`，`VICTORY_NATIVE_1440P=1`、关闭帧生成、60 FPS 上限）下 9 组自动化 3,400 帧对照实测（含 2K 原生、DLSS Quality / Balanced / Performance，以及已证伪的 `VICTORY_GUARD_HOT=35` 对照）。每轮均使用同一海边露台存档的独立副本，统计 `f ≥ 2400` 与 `f ≥ 3000` 稳态窗口的呈现间隔（自动化监测状态下 `status=142213121` / `DXGI_STATUS_OCCLUDED`），并附 `nvidia-smi` GPU 功耗/温度/利用率遥测及第 2400/2640/3360 帧人工画质核验结论。完整分析见 [Wave-22 总结与 60 FPS 路线图](../docs/wave22-summary.zh-CN.md)（[English](../docs/wave22-summary.md)）。
