@@ -447,8 +447,16 @@ extern "system" fn cancel(this: *mut Resolver, cookie: Unknown) -> HRESULT {
     f(host, cookie)
 }
 
+fn audio_trace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AUDIO_TRACE").is_some_and(|v| v == "1"))
+}
+
 /// The host's resolver behind our proxy.
 pub extern "system" fn MFCreateSourceResolver(out: *mut *mut Resolver) -> HRESULT {
+    if audio_trace() {
+        tracing::info!("audio trace: MFCreateSourceResolver called");
+    }
     if out.is_null() {
         return E_POINTER;
     }

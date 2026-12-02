@@ -376,6 +376,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
+            victory_gpu::title_memory_freed(address as usize, 0);
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }
@@ -2503,32 +2504,68 @@ fn soft_read(at: usize, to: *mut u8, len: usize) -> (bool, usize) {
     if len == 0 || !maybe_lazy(at, len) {
         return (false, len);
     }
-    let found = {
+    const BATCH: usize = 16;
+    let end = at.saturating_add(len);
+    let mut batch: [Option<(usize, usize, Slice)>; BATCH] = [const { None }; BATCH];
+    let mut count_views = 0usize;
+    let miss_len = {
         let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner());
         match lazy.range(..=at).next_back().filter(|(base, view)| at < **base + view.0) {
-            Some((&base, (size, slice))) => Ok((base, *size, slice.clone())),
-            None => Err(lazy.range(at..).next().map_or(len, |(&next, _)| (next - at).min(len))),
+            Some((&base, (size, slice))) => {
+                batch[0] = Some((base, *size, slice.clone()));
+                count_views = 1;
+                let mut cursor = base.saturating_add(*size);
+                if cursor < end {
+                    for (&next_base, (next_size, next_slice)) in lazy.range(cursor..) {
+                        if next_base != cursor || count_views >= BATCH {
+                            break;
+                        }
+                        batch[count_views] = Some((next_base, *next_size, next_slice.clone()));
+                        count_views += 1;
+                        cursor = next_base.saturating_add(*next_size);
+                        if cursor >= end {
+                            break;
+                        }
+                    }
+                }
+                0
+            }
+            None => lazy.range(at..).next().map_or(len, |(&next, _)| (next - at).min(len)),
         }
     };
-    let (base, size, slice) = match found {
-        Ok(view) => view,
-        Err(n) => return (false, n),
-    };
-    let n = (base + size - at).min(len);
-    let (first, within) = ((at - base) / PAGE, (at - base) % PAGE);
-    // Committed, as the view would be when mapped: a page nothing wrote
-    // reads as zeros, as it would there. (The section is held: its view
-    // stands while the bytes are copied, whatever the title unmaps.)
-    let Some(window) = slice.section.window(slice.index + first, (within + n).div_ceil(PAGE)) else {
-        materialize_for(at, n, Touch::Asked);
-        return (false, n);
-    };
-    // SAFETY: `n` committed bytes of the section's view; the caller's `to`
-    // holds as many. The title's writes to the pages race as on the console.
-    unsafe { std::ptr::copy_nonoverlapping((window + within) as *const u8, to, n) };
+    if count_views == 0 {
+        return (false, miss_len);
+    }
+    let mut cur_at = at;
+    let mut copied = 0usize;
+    for entry in &mut batch[..count_views] {
+        let Some((base, size, slice)) = entry.take() else {
+            break;
+        };
+        let n = (base + size - cur_at).min(len - copied);
+        let (first, within) = ((cur_at - base) / PAGE, (cur_at - base) % PAGE);
+        // Committed, as the view would be when mapped: a page nothing wrote
+        // reads as zeros, as it would there. (The section is held: its view
+        // stands while the bytes are copied, whatever the title unmaps.)
+        let Some(window) = slice.section.window(slice.index + first, (within + n).div_ceil(PAGE)) else {
+            if copied == 0 {
+                materialize_for(cur_at, n, Touch::Asked);
+                return (false, n);
+            }
+            break;
+        };
+        // SAFETY: `n` committed bytes of the section's view; the caller's `to + copied`
+        // holds as many. The title's writes to the pages race as on the console.
+        unsafe { std::ptr::copy_nonoverlapping((window + within) as *const u8, to.add(copied), n) };
+        copied += n;
+        cur_at += n;
+        if copied >= len {
+            break;
+        }
+    }
     count(Soft::Reads, 1);
-    count(Soft::ReadBytes, n as u64);
-    (true, n)
+    count(Soft::ReadBytes, copied as u64);
+    (true, copied)
 }
 
 /// For the GPU side (`victory_gpu::SoftViews::runs`): the parts of

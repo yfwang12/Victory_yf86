@@ -253,6 +253,7 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
     }
     // SAFETY: the title passes its request; packed fields are copied out.
     let counts = unsafe { std::ptr::addr_of!((*contexts).counts).read_unaligned() };
+    tracing::info!(?counts, "AcpHalAllocateShapeContexts");
     let mut arrays: [*mut c_void; 6] = [std::ptr::null_mut(); 6];
     let mut addresses = [0u32; 6];
     for i in 0..6 {

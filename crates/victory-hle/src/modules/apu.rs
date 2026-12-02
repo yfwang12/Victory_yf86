@@ -154,6 +154,73 @@ struct DecodeTiming {
     max_decode_us: u128,
 }
 
+#[derive(Default)]
+struct TraceStats {
+    since: Option<Instant>,
+    ok: [u64; 2],
+    bad_packet: [u64; 2],
+    zero_frames: [u64; 2],
+    invalid: u64,
+    peak: [f32; 2],
+    first_frame_nonzero: u64,
+    pitch_not_one: u64,
+    min_frame_count: u32,
+    max_frame_count: u32,
+    min_decoded: usize,
+    max_decoded: usize,
+    err_logged: u32,
+}
+
+impl TraceStats {
+    fn reset(&mut self) {
+        self.since = Some(Instant::now());
+        self.ok = [0; 2];
+        self.bad_packet = [0; 2];
+        self.zero_frames = [0; 2];
+        self.invalid = 0;
+        self.peak = [0.0; 2];
+        self.first_frame_nonzero = 0;
+        self.pitch_not_one = 0;
+        self.min_frame_count = u32::MAX;
+        self.max_frame_count = 0;
+        self.min_decoded = usize::MAX;
+        self.max_decoded = 0;
+    }
+
+    fn maybe_flush(&mut self) {
+        let now = Instant::now();
+        let since = *self.since.get_or_insert(now);
+        if now.duration_since(since) >= Duration::from_secs(2) {
+            tracing::info!(
+                ch1_ok = self.ok[0],
+                ch1_bad = self.bad_packet[0],
+                ch1_zero = self.zero_frames[0],
+                ch1_peak = self.peak[0],
+                ch2_ok = self.ok[1],
+                ch2_bad = self.bad_packet[1],
+                ch2_zero = self.zero_frames[1],
+                ch2_peak = self.peak[1],
+                invalid = self.invalid,
+                first_frame_nonzero = self.first_frame_nonzero,
+                pitch_not_one = self.pitch_not_one,
+                min_fc = self.min_frame_count,
+                max_fc = self.max_frame_count,
+                min_dec = self.min_decoded,
+                max_dec = self.max_decoded,
+                "audio trace: Opus summary"
+            );
+            self.reset();
+        }
+    }
+}
+
+fn audio_trace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AUDIO_TRACE").is_some_and(|v| v == "1"))
+}
+
+static TRACE_STATS: Mutex<Option<TraceStats>> = Mutex::new(None);
+
 impl DecodeTiming {
     fn new() -> Self {
         Self { since: Instant::now(), packets: 0, slow: 0, wait_us: 0,
@@ -320,7 +387,23 @@ pub extern "system" fn XApuEnqueueCommand(
     match id.kind {
         ACTIVATE => {
             // SAFETY: an activate command is this struct.
-            let channels = unsafe { command.cast::<Activate>().read_unaligned() }.channels;
+            let act = unsafe { command.cast::<Activate>().read_unaligned() };
+            let channels = act.channels;
+            if audio_trace() {
+                let init_length = act.init_length;
+                let start_pitch = act.start_pitch;
+                let processing_length = act.processing_length;
+                if channels != 1 || init_length != 0 || processing_length != 0 || (start_pitch != 0.0 && start_pitch != 1.0) {
+                    tracing::info!(
+                        stream,
+                        channels,
+                        init_length,
+                        start_pitch,
+                        processing_length,
+                        "audio trace: Opus activate (notable)"
+                    );
+                }
+            }
             tracing::debug!(stream, channels, "Opus stream activated");
             result.error = if decoder.is_some() {
                 ALREADY_ACTIVE
@@ -391,16 +474,43 @@ fn process(decoder: &mut OpusDecoder, scratch: &mut [f32], options: u32, command
     result.output = output;
     if input.is_null() || output.is_null() || input_length == 0 {
         result.error = E_INVALIDARG;
+        if audio_trace() {
+            let mut g = TRACE_STATS.lock().unwrap_or_else(|e| e.into_inner());
+            let s = g.get_or_insert_with(TraceStats::default);
+            s.invalid += 1;
+            s.maybe_flush();
+        }
         return;
     }
     // SAFETY: the title's packet in its connection memory.
     let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
     let pcm = &mut scratch[..MAX_FRAMES * channels];
     pcm.fill(0.0);
+    let ch_idx = (channels.saturating_sub(1)).min(1);
     let decoded = match decoder.decode(packet, MAX_FRAMES, pcm) {
         Ok(n) => n,
-        Err(_) => {
+        Err(err) => {
             result.error = BAD_PACKET;
+            if audio_trace() {
+                let mut g = TRACE_STATS.lock().unwrap_or_else(|e| e.into_inner());
+                let s = g.get_or_insert_with(TraceStats::default);
+                s.bad_packet[ch_idx] += 1;
+                if s.err_logged < 16 {
+                    s.err_logged += 1;
+                    let head: Vec<u8> = packet.iter().take(16).copied().collect();
+                    tracing::info!(
+                        channels,
+                        input_length,
+                        first_frame = { command.first_frame },
+                        frame_count = { command.frame_count },
+                        target_pitch = { command.target_pitch },
+                        ?err,
+                        head = ?head,
+                        "audio trace: Opus decode error"
+                    );
+                }
+                s.maybe_flush();
+            }
             return;
         }
     };
@@ -409,6 +519,46 @@ fn process(decoder: &mut OpusDecoder, scratch: &mut [f32], options: u32, command
         .min(command.frame_count as usize)
         .min(output_length as usize / (4 * channels));
     let kept = &pcm[first * channels..(first + frames) * channels];
+    if audio_trace() {
+        let mut g = TRACE_STATS.lock().unwrap_or_else(|e| e.into_inner());
+        let s = g.get_or_insert_with(|| {
+            let mut t = TraceStats::default();
+            t.reset();
+            t
+        });
+        s.ok[ch_idx] += 1;
+        if frames == 0 {
+            s.zero_frames[ch_idx] += 1;
+        }
+        let pk = kept.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+        if pk > s.peak[ch_idx] {
+            s.peak[ch_idx] = pk;
+        }
+        if command.first_frame != 0 {
+            s.first_frame_nonzero += 1;
+        }
+        if (command.target_pitch - 1.0).abs() > 0.001 && command.target_pitch != 0.0 {
+            if s.pitch_not_one == 0 {
+                tracing::info!(
+                    channels,
+                    target_pitch = { command.target_pitch },
+                    pitch_ramp = { command.pitch_ramp },
+                    first_frame = { command.first_frame },
+                    frame_count = { command.frame_count },
+                    input_length,
+                    output_length,
+                    decoded,
+                    "audio trace: sample Opus process params"
+                );
+            }
+            s.pitch_not_one += 1;
+        }
+        s.min_frame_count = s.min_frame_count.min(command.frame_count);
+        s.max_frame_count = s.max_frame_count.max(command.frame_count);
+        s.min_decoded = s.min_decoded.min(decoded);
+        s.max_decoded = s.max_decoded.max(decoded);
+        s.maybe_flush();
+    }
     let bytes = frames * channels * 4;
     if bytes > 0 {
         // SAFETY: `output` is non-null and holds at least `bytes <= output_length` bytes;

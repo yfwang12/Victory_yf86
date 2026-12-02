@@ -113,9 +113,101 @@ static MODE: AtomicU8 = AtomicU8::new(Mode::Off as u8);
 /// Open movies seen so far, and whether each is skipped.
 static MOVIES: Mutex<Option<HashMap<usize, bool>>> = Mutex::new(None);
 
+fn audio_trace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AUDIO_TRACE").is_some_and(|v| v == "1"))
+}
+
+static ORIG_OPEN_OPTS: AtomicUsize = AtomicUsize::new(0);
+static ORIG_SET_SND: AtomicUsize = AtomicUsize::new(0);
+static ORIG_SET_VOL: AtomicUsize = AtomicUsize::new(0);
+static ORIG_CLOSE_TRACE: AtomicUsize = AtomicUsize::new(0);
+
+extern "system" fn trace_open_opts(a: usize, b: usize, c: usize, d: usize) -> *mut Movie {
+    let orig: extern "system" fn(usize, usize, usize, usize) -> *mut Movie =
+        unsafe { std::mem::transmute(ORIG_OPEN_OPTS.load(Ordering::Acquire)) };
+    let movie = orig(a, b, c, d);
+    if !movie.is_null() {
+        let m = unsafe { &*movie };
+        tracing::info!(
+            movie = format_args!("{:#x}", movie as usize),
+            width = m.width,
+            height = m.height,
+            frames = m.frames,
+            fps_n = m.frame_rate,
+            fps_d = m.frame_rate_div,
+            open_flags = format_args!("{:#x}", m.open_flags),
+            arg_flags = format_args!("{:#x}", c),
+            "audio trace: BinkOpenWithOptions"
+        );
+    } else {
+        tracing::info!(arg_flags = format_args!("{:#x}", c), "audio trace: BinkOpenWithOptions returned NULL");
+    }
+    movie
+}
+
+extern "system" fn trace_set_snd(a: usize, b: usize) -> usize {
+    let orig: extern "system" fn(usize, usize) -> usize =
+        unsafe { std::mem::transmute(ORIG_SET_SND.load(Ordering::Acquire)) };
+    let r = orig(a, b);
+    tracing::info!(
+        open_fn = format_args!("{a:#x}"),
+        param = format_args!("{b:#x}"),
+        ret = format_args!("{r:#x}"),
+        "audio trace: BinkSetSoundSystem"
+    );
+    r
+}
+
+extern "system" fn trace_set_vol(movie: *mut Movie, track_id: u32, volume: i32) {
+    let orig: extern "system" fn(*mut Movie, u32, i32) =
+        unsafe { std::mem::transmute(ORIG_SET_VOL.load(Ordering::Acquire)) };
+    tracing::info!(
+        movie = format_args!("{:#x}", movie as usize),
+        track_id,
+        volume,
+        "audio trace: BinkSetVolume"
+    );
+    orig(movie, track_id, volume);
+}
+
+extern "system" fn trace_close(movie: *mut Movie) {
+    let orig: extern "system" fn(*mut Movie) =
+        unsafe { std::mem::transmute(ORIG_CLOSE_TRACE.load(Ordering::Acquire)) };
+    tracing::info!(
+        movie = format_args!("{:#x}", movie as usize),
+        "audio trace: BinkClose"
+    );
+    orig(movie);
+}
+
 /// The address an import of `dll!name` found at `address` is bound to:
 /// a wrapper when movies are skipped and it is a wrapped Bink export.
 pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
+    let is_bink = dll
+        .get(..4)
+        .is_some_and(|start| start.eq_ignore_ascii_case("bink"));
+    if is_bink && address != 0 && audio_trace() {
+        match name {
+            "BinkOpenWithOptions" => {
+                ORIG_OPEN_OPTS.store(address, Ordering::Release);
+                return trace_open_opts as *const () as usize;
+            }
+            "BinkSetSoundSystem" => {
+                ORIG_SET_SND.store(address, Ordering::Release);
+                return trace_set_snd as *const () as usize;
+            }
+            "BinkSetVolume" => {
+                ORIG_SET_VOL.store(address, Ordering::Release);
+                return trace_set_vol as *const () as usize;
+            }
+            "BinkClose" if parse_mode(std::env::var_os("VICTORY_SKIP_BINK").as_deref()) == Mode::Off => {
+                ORIG_CLOSE_TRACE.store(address, Ordering::Release);
+                return trace_close as *const () as usize;
+            }
+            _ => {}
+        }
+    }
     static FROM_ENV: OnceLock<Mode> = OnceLock::new();
     let mode = *FROM_ENV.get_or_init(|| {
         let mode = parse_mode(std::env::var_os("VICTORY_SKIP_BINK").as_deref());
