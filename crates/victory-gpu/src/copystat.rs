@@ -294,7 +294,31 @@ pub(crate) fn compared(src: usize, len: usize, written: usize) {
 }
 
 /// A copy of `len` bytes from `src` (memory type `kind`) took `us`.
+/// `0` = uninitialized, `1` = off (default), `2` = on (`VICTORY_DIAG_HOT=1`).
+/// Read via a plain relaxed atomic in [`own`] so `GlobalAlloc` never allocates
+/// or calls `std::env::var_os` re-entrantly.
+static HOT_DIAG: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether expensive per-call / per-allocation diagnostic hooks (`Counting`
+/// global allocator atomic tracking, per-refresh `RANGES` mutex, per-list-call
+/// `recorded` timing, and per-dirty-range `traffic::moved` mutex) are active.
+/// Opt-in via `VICTORY_DIAG_HOT=1` so `--features diagnostics` builds keep full
+/// frame-time logs, screenshots, and scripted keys without hot-path lock overhead.
+#[inline]
+pub(crate) fn hot_diag() -> bool {
+    let state = HOT_DIAG.load(Relaxed);
+    if state != 0 {
+        return state == 2;
+    }
+    let on = std::env::var_os("VICTORY_DIAG_HOT").is_some_and(|v| v == "1");
+    HOT_DIAG.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
 pub(crate) fn range(src: usize, len: usize, us: u64, kind: u32) {
+    if !hot_diag() {
+        return;
+    }
     let mut map = RANGES.lock().unwrap_or_else(|e| e.into_inner());
     let e = map
         .get_or_insert_with(HashMap::new)
@@ -332,6 +356,9 @@ fn block_class(size: usize) -> usize {
 }
 
 fn own(size: usize, made: bool) {
+    if HOT_DIAG.load(Relaxed) != 2 {
+        return;
+    }
     let class = block_class(size);
     let own = &OWN[bank()].0;
     if made {
@@ -1024,6 +1051,9 @@ fn submitter(all: &mut Vec<(u32, Submitter)>, id: u32) -> &mut Submitter {
 
 /// A list call on this thread that began at `started` has returned.
 pub(crate) fn recorded(started: std::time::Instant) {
+    if !hot_diag() {
+        return;
+    }
     let took = started.elapsed();
     let ns = took.as_nanos() as u64;
     crate::timeline::called(took);

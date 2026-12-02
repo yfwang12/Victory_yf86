@@ -174,6 +174,29 @@ static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 static CHUNKS: AtomicU64 = AtomicU64::new(0);
 static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// Per-category translation nanoseconds (flushed once per chunk from TLS to
+/// avoid atomic contention): `[draws, dispatches, indirects, state, bind_tables, bind_rest]`.
+#[cfg(feature = "diagnostics")]
+static PHASE_NS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    static BIND_TLS_NS: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0; 2]) };
+}
+
+/// Records `tables_ns` and `rest_ns` from `draw::State::bind` into TLS (flushed
+/// into [`PHASE_NS`] once per chunk in [`Recording::run`]).
+#[cfg(feature = "diagnostics")]
+#[inline]
+pub(crate) fn note_bind_ns(tables_ns: u64, rest_ns: u64) {
+    BIND_TLS_NS.with(|b| {
+        let mut cur = b.get();
+        cur[0] += tables_ns;
+        cur[1] += rest_ns;
+        b.set(cur);
+    });
+}
+
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -246,10 +269,21 @@ impl Recording {
             };
             let began = std::time::Instant::now();
             let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            crate::host::flush_retired_tls();
             STATS[0].fetch_add(calls, Relaxed);
             let took = began.elapsed().as_micros() as u64;
             STATS[1].fetch_add(took, Relaxed);
             crate::frametrial::add(crate::frametrial::THIN_US, took);
+            #[cfg(feature = "diagnostics")]
+            BIND_TLS_NS.with(|b| {
+                let [tables_ns, rest_ns] = b.replace([0; 2]);
+                if tables_ns != 0 {
+                    PHASE_NS[4].fetch_add(tables_ns, Relaxed);
+                }
+                if rest_ns != 0 {
+                    PHASE_NS[5].fetch_add(rest_ns, Relaxed);
+                }
+            });
             let mut inner = held(&self.inner);
             inner.kept.push(chunk);
             if closed {
@@ -304,7 +338,11 @@ fn back_list(kind: u32) -> This {
 }
 
 fn start() {
-    let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
+    let threads = std::env::var("VICTORY_THIN_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(8usize)
+        .clamp(1, 32);
     // Round 13, trial THIN_MORE (`crate::frametrial`): this many threads
     // more, which take work only while the trial is on.
     let extra = if crate::frametrial::named("THIN_MORE") { THIN_MORE } else { 0 };
@@ -380,14 +418,49 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
+    let uav_skipped = super::UAV_SKIPPED.swap(0, Relaxed) as f64 / frames;
+    let bs: [f64; 5] = std::array::from_fn(|i| super::BARRIER_STATS[i].swap(0, Relaxed) as f64 / frames);
     tracing::info!(
-        "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}",
+        "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; redundant UAV barriers skipped {:.0} (enhanced filtered tex={:.0} other={:.0}, emitted global={:.0} per_res={:.0} sync={:.0})",
         s[0],
         s[1] / 1000.0,
         s[2],
         CHUNKS.swap(0, Relaxed) as f64 / frames,
-        s[3]
+        s[3],
+        uav_skipped,
+        bs[0],
+        bs[1],
+        bs[2],
+        bs[4],
+        bs[3],
     );
+    #[cfg(feature = "diagnostics")]
+    {
+        let p: [f64; 6] = std::array::from_fn(|i| PHASE_NS[i].swap(0, Relaxed) as f64 / 1e6 / frames);
+        let lv = crate::descriptor::host::take_list_views_stats();
+        let bt = crate::draw::take_bind_table_ns();
+        tracing::info!(
+            "thin translate split per frame (all threads, ms): draws={:.1}, dispatches={:.1}, indirects={:.1}, state={:.1} (of these bind_tables={:.1}, bind_rest={:.1}); ListViews hits={:.0} buf_fast={:.0} misses=[buf:{:.0},tex:{:.0},stale:{:.0}] clears=[sh:{:.2},fr:{:.2},full:{:.2}] cbvs={:.0}; bind_tables_ms=[fresh:{:.1},dyn:{:.1},listed:{:.1},cbv:{:.1},read:{:.1},commit:{:.1}]",
+            p[0], p[1], p[2], p[3], p[4], p[5],
+            lv[0] as f64 / frames, lv[8] as f64 / frames,
+            lv[1] as f64 / frames, lv[4] as f64 / frames, lv[5] as f64 / frames,
+            lv[2] as f64 / frames, lv[6] as f64 / frames, lv[7] as f64 / frames,
+            lv[3] as f64 / frames,
+            bt[0] as f64 / 1e6 / frames, bt[1] as f64 / 1e6 / frames, bt[2] as f64 / 1e6 / frames,
+            bt[3] as f64 / 1e6 / frames, bt[4] as f64 / 1e6 / frames, bt[5] as f64 / 1e6 / frames,
+        );
+        let pats = super::take_barrier_patterns();
+        if !pats.is_empty() {
+            let summary: Vec<String> = pats
+                .into_iter()
+                .take(12)
+                .map(|((k, sb, sa, ab, aa, c), n)| {
+                    format!("k{k}:sb={sb:#x}/sa={sa:#x}/ab={ab:#x}/aa={aa:#x}:c{c}({:.0})", n as f64 / frames)
+                })
+                .collect();
+            tracing::info!("enhanced barrier top patterns/frame: {}", summary.join(", "));
+        }
+    }
 }
 
 #[inline]
@@ -594,8 +667,24 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     }
     0
 }
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
-    front(this).put(BARRIER_GROUPS, &[u64::from(count)]);
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    #[cfg(windows)]
+    {
+        let (class, res_len, res) = super::classify_barrier_groups_resources(count, groups);
+        if class == 3 && res_len > 0 {
+            let mut words = [0u64; 9];
+            words[0] = u64::from(count) | (u64::from(class) << 32) | (u64::from(res_len as u32) << 40);
+            words[1..1 + res_len].copy_from_slice(&res[..res_len]);
+            front(this).put(BARRIER_GROUPS, &words[..1 + res_len]);
+            return;
+        }
+        front(this).put(BARRIER_GROUPS, &[u64::from(count) | (u64::from(class) << 32)]);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = groups;
+        front(this).put(BARRIER_GROUPS, &[u64::from(count) | (2u64 << 32)]);
+    }
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
     let count = if items.is_null() { 0 } else { count };
@@ -730,6 +819,8 @@ extern "system" fn copy_texture_region_x(
 fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
+    #[cfg(feature = "diagnostics")]
+    let mut phase_ns = [0u64; 4];
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
         let w = &stream[i + 1..i + 1 + len];
@@ -758,7 +849,27 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         if skip && op != CLOSE && op != RESET {
             continue;
         }
-        if run_plain(op, list, w) {
+        #[cfg(feature = "diagnostics")]
+        let op_start = std::time::Instant::now();
+        let plain = run_plain(op, list, w);
+        if plain {
+            #[cfg(feature = "diagnostics")]
+            {
+                let bucket = if op == Plain::DRAW as u64
+                    || op == Plain::DRAW_INDEXED as u64
+                    || op == Plain::DISPATCH_MESH as u64
+                    || op == Plain::DISPATCH_MESH_X as u64
+                {
+                    0
+                } else if op == Plain::DISPATCH as u64 || op == Plain::DISPATCH_X as u64 {
+                    1
+                } else if op == Plain::EXECUTE_INDIRECT as u64 {
+                    2
+                } else {
+                    3
+                };
+                phase_ns[bucket] += op_start.elapsed().as_nanos() as u64;
+            }
             continue;
         }
         let n = w.first().map_or(0, |&n| n as usize);
@@ -775,7 +886,23 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             BARRIER => {
                 super::barrier(list, n as u32, at_or(w, 1));
             }
-            BARRIER_GROUPS => super::barrier_groups(list, n as u32, std::ptr::null()),
+            BARRIER_GROUPS => {
+                #[cfg(windows)]
+                {
+                    let word = w.first().copied().unwrap_or(0);
+                    let count = word as u32;
+                    let class = ((word >> 32) & 0xff) as u8;
+                    let res_len = ((word >> 40) & 0xff) as usize;
+                    let resources = if class == 3 && res_len > 0 && w.len() >= 1 + res_len {
+                        &w[1..1 + res_len]
+                    } else {
+                        &[][..]
+                    };
+                    super::barrier_groups_with_resources(list, count, class, resources);
+                }
+                #[cfg(not(windows))]
+                super::barrier_groups(list, n as u32, std::ptr::null());
+            }
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
@@ -836,6 +963,16 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 );
             }
             _ => {}
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            phase_ns[3] += op_start.elapsed().as_nanos() as u64;
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    for (slot, &ns) in PHASE_NS[..4].iter().zip(&phase_ns) {
+        if ns != 0 {
+            slot.fetch_add(ns, Relaxed);
         }
     }
     (calls, closed)

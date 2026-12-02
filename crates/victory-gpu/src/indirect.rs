@@ -401,8 +401,8 @@ pub(crate) fn bound(
     spec: (u32, u32, u32),
 ) -> Option<ID3D12Resource> {
     let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
-    let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
-    clamp_into(list, c, &dst, budget, src, count, spec, false).then_some(dst)
+    let (c, (budget, budget_res), dst) = (clamp()?, list.budget_with_resource()?, list.indirect_scratch(bytes)?);
+    clamp_into(list, c, &dst, budget, Some(&budget_res), src, count, spec, false).then_some(dst)
 }
 
 /// [`bound`] for a window of records clamped ahead of the draws that will
@@ -421,8 +421,8 @@ pub(crate) fn bound_ahead(
     spec: (u32, u32, u32),
 ) -> Option<ID3D12Resource> {
     let bytes = validate_layout(spec, src.1, None)?;
-    let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
-    clamp_into(list, c, &dst, budget, src, None, spec, true).then_some(dst)
+    let (c, (budget, budget_res), dst) = (clamp()?, list.budget_with_resource()?, list.indirect_scratch(bytes)?);
+    clamp_into(list, c, &dst, budget, Some(&budget_res), src, None, spec, true).then_some(dst)
 }
 
 /// [`record_clamp_as`] into `list`'s scratch buffer `dst`, from the state
@@ -434,15 +434,43 @@ fn clamp_into(
     c: &Clamp,
     dst: &ID3D12Resource,
     budget: u64,
+    budget_res: Option<&ID3D12Resource>,
     src: (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     spec: (u32, u32, u32),
     ahead: bool,
 ) -> bool {
     let before = list.indirect_state(dst);
-    let recorded = record_clamp_as(c, &list.list, (dst, before), budget, src, count, spec, ahead);
+    let can_per_res = crate::list::per_resource_uav_on()
+        && budget_res.is_some_and(is_uav_res)
+        && is_uav_res(src.0)
+        && count.is_none_or(|(c, _)| is_uav_res(c));
+    let uav_wait = if can_per_res {
+        list.is_uav_dirty()
+    } else {
+        list.take_uav_dirty()
+    };
+    let recorded = record_clamp_as_opt(
+        c,
+        &list.list,
+        (dst, before),
+        budget,
+        if can_per_res { budget_res } else { None },
+        src,
+        count,
+        spec,
+        ahead,
+        uav_wait,
+    );
     if recorded {
         list.indirect_readable(dst);
+        if spec.2 > 0 {
+            // The clamp dispatch writes `budget` UAV; mark dirty so the next
+            // clamp orders after it.
+            list.mark_uav_dirty();
+        }
+    } else if uav_wait && !can_per_res {
+        list.mark_uav_dirty();
     }
     recorded
 }
@@ -452,16 +480,32 @@ fn clamp_into(
 /// `INDIRECT_ARGUMENT`. `ahead`: the records are a window clamped ahead of
 /// their draws ([`bound_ahead`]). False, with nothing recorded, if the
 /// layout or the addresses do not fit the clamp.
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 fn record_clamp_as(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    dst: (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: u64,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+    ahead: bool,
+) -> bool {
+    record_clamp_as_opt(c, l, dst, budget, None, src, count, spec, ahead, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_clamp_as_opt(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
+    budget_res: Option<&ID3D12Resource>,
     (src, src_offset): (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     (kind, stride, records): (u32, u32, u32),
     ahead: bool,
+    uav_wait: bool,
 ) -> bool {
     let Some(bytes) = validate_layout(
         (kind, stride, records),
@@ -521,22 +565,45 @@ fn record_clamp_as(
     let waits = crate::copystat::barrier_test() & 2 == 0;
     #[cfg(not(feature = "diagnostics"))]
     let waits = true;
-    let first = [
-        uav_barrier(),
+    let second = [transition(
+        dst,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+    )];
+    if waits && !uav_wait {
+        crate::list::UAV_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let mut first_buf: [D3D12_RESOURCE_BARRIER; 4] = [
+        transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
         transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
     ];
-    let second = [
-        uav_barrier(),
-        transition(
-            dst,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-        ),
-    ];
-    let skip = usize::from(!waits);
+    let mut first_len = 0usize;
+    if waits && uav_wait {
+        if let Some(budget_r) = budget_res {
+            first_buf[first_len] = uav_barrier_of(src);
+            first_len += 1;
+            if let Some((cnt, _)) = count
+                && windows::core::Interface::as_raw(cnt) != windows::core::Interface::as_raw(src)
+            {
+                first_buf[first_len] = uav_barrier_of(cnt);
+                first_len += 1;
+            }
+            if windows::core::Interface::as_raw(budget_r) != windows::core::Interface::as_raw(src) {
+                first_buf[first_len] = uav_barrier_of(budget_r);
+                first_len += 1;
+            }
+        } else {
+            first_buf[first_len] = uav_barrier();
+            first_len += 1;
+        }
+    }
+    first_buf[first_len] = transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    first_len += 1;
     unsafe {
         // Earlier shader writes (the title's argument and count passes) first.
-        l.ResourceBarrier(&first[skip..]);
+        l.ResourceBarrier(&first_buf[..first_len]);
         if records > 0 {
             l.SetComputeRootSignature(&c.root);
             l.SetPipelineState(&c.pso);
@@ -547,7 +614,7 @@ fn record_clamp_as(
             l.SetComputeRootUnorderedAccessView(4, budget);
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
-        l.ResourceBarrier(&second[skip..]);
+        l.ResourceBarrier(&second);
     }
     true
 }
@@ -581,7 +648,7 @@ pub(crate) fn open_batch(
     recent: &[(u64, ID3D12Resource)],
 ) -> Option<(batch::Table, ID3D12Resource)> {
     let c = batch_clamp()?;
-    let budget = list.budget()?;
+    let (budget, budget_res) = list.budget_with_resource()?;
     let (jobs, at) = list.scratch(batch::TABLE)?;
     let (dst, base, before) = list.batch_place()?;
     let gpu = |b: &ID3D12Resource| {
@@ -591,6 +658,8 @@ pub(crate) fn open_batch(
     // A source there is none of is the first again, which no job names.
     let mut ids = [0u64; batch::SOURCES];
     let mut sources = [gpu(source.1)?; batch::SOURCES];
+    let mut uav_refs: Vec<&ID3D12Resource> = Vec::with_capacity(batch::SOURCES + 1);
+    uav_refs.push(source.1);
     ids[0] = source.0;
     let others = recent.iter().filter(|r| r.0 != source.0).take(batch::SOURCES - 1);
     for (i, (id, buffer)) in others.enumerate() {
@@ -599,11 +668,32 @@ pub(crate) fn open_batch(
             // copies draws read (`Shadow::refresh`).
             list.keep(buffer);
             (ids[i + 1], sources[i + 1]) = (*id, at);
+            uav_refs.push(buffer);
         }
     }
+    uav_refs.push(&budget_res);
+    let can_per_res = crate::list::per_resource_uav_on() && uav_refs.iter().all(|r| is_uav_res(r));
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
-    batch::record(c, &list.list, (&dst, before), budget, sources, jobs);
+    let uav_wait = if can_per_res {
+        list.is_uav_dirty()
+    } else {
+        list.take_uav_dirty()
+    };
+    if !uav_wait {
+        crate::list::UAV_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    batch::record_opt(
+        c,
+        &list.list,
+        (&dst, before),
+        budget,
+        sources,
+        jobs,
+        uav_wait,
+        if can_per_res { Some(&uav_refs) } else { None },
+    );
+    list.mark_uav_dirty();
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
     Some((unsafe { batch::Table::new(at, base, ids) }, dst))
@@ -614,6 +704,27 @@ pub(crate) fn open_batch(
 #[cfg(feature = "diagnostics")]
 pub(crate) fn batch_for(device: &ID3D12Device) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
     make_from(device, batch::SOURCE).map(|c| (c.root, c.pso))
+}
+
+pub(super) fn is_uav_res(res: &ID3D12Resource) -> bool {
+    // SAFETY: live D3D12 resource.
+    unsafe { res.GetDesc() }.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0
+}
+
+pub(super) fn uav_barrier_of(res: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: caller keeps `res` alive across `ResourceBarrier`, and
+                // `ManuallyDrop` never releases the borrowed COM pointer.
+                pResource: std::mem::ManuallyDrop::new(Some(unsafe {
+                    std::mem::transmute_copy::<ID3D12Resource, ID3D12Resource>(res)
+                })),
+            }),
+        },
+    }
 }
 
 fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
@@ -2697,7 +2808,8 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             }
             sig.unwrap()
         };
-        // Three records of 65,535 x 16 groups: about half the budget each.
+        // Exactly half the budget each, so two fill it under either
+        // overflow policy. A small remainder would let the final group fit.
         let Some((big, big_ptr)) = host.shared_buffer(3 * u64::from(STRIDE)) else {
             return;
         };
@@ -2710,7 +2822,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         // SAFETY: mapped buffers of these sizes; nothing runs yet.
         unsafe {
             for i in 0..3 {
-                let words = [65535u32, 16, 1];
+                let words = [32768u32, 32, 1];
                 std::ptr::copy_nonoverlapping(
                     words.as_ptr().cast::<u8>(),
                     big_ptr.add(i * STRIDE as usize),
@@ -3193,7 +3305,14 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             };
             assert_eq!(out.iter().filter(|&&v| v == 1 << 22).count(), filled, "{times} times {records}: {out:?}");
             assert!(out.iter().all(|&v| v == 0 || v == 1 << 22));
-            assert_eq!(spent, BUDGET.min((1 << 26) * times * records as u32));
+            // If a repeated job cannot fit, the default policy charges
+            // nothing for that job. REST spends the remaining budget.
+            let expected = if rest() != 0 && filled < records as usize {
+                BUDGET
+            } else {
+                filled as u32 * times * (1 << 26)
+            };
+            assert_eq!(spent, expected);
         }
     }
 

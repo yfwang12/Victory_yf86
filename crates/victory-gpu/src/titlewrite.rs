@@ -94,9 +94,12 @@ pub(crate) fn copy_for_test(real: usize) -> usize {
     copy as *const () as usize
 }
 
-/// The most a block takes of copies beside its guard before it is opened; a
-/// store counts as [`A_STORE`].
+/// The most a block takes of stores/faults beside its guard before it is opened;
+/// a changing store counts as [`A_STORE`].
 pub(crate) const MOST: u32 = 32;
+/// Higher cap for fault-free intercepted `memcpy`/`memmove`/`memset` copies
+/// beside the guard, avoiding `GUARDS` lock stalls and `VirtualProtect` churn.
+pub(crate) const MOST_COPY: u32 = 256;
 const A_STORE: u32 = 8;
 
 unsafe extern "system-unwind" fn copy(to: *mut u8, from: *const u8, n: usize) -> *mut u8 {
@@ -198,7 +201,7 @@ fn in_pieces(to: usize, n: usize, same: impl Fn(usize, usize, usize) -> bool, pu
                 offset += len;
                 continue;
             }
-            match crate::watch::put_beside(at / BLOCK, 1, |delta| put(at.wrapping_add(delta), offset, len)) {
+            match crate::watch::put_beside_with_limit(at / BLOCK, 1, MOST_COPY, |delta| put(at.wrapping_add(delta), offset, len)) {
                 Beside::Done => {
                     add(1);
                     offset += len;

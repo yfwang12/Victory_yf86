@@ -14,7 +14,7 @@
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use super::{Clamp, uav_barrier};
+use super::{Clamp, uav_barrier, uav_barrier_of};
 use crate::host::transition;
 
 /// The jobs of one pass.
@@ -261,14 +261,49 @@ impl Table {
 /// which is in state `before` and left in `INDIRECT_ARGUMENT`: after every
 /// earlier shader write (the title's argument passes), before what reads
 /// the clamped records.
+#[allow(dead_code)]
 pub(super) fn record(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    dst: (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: u64,
+    sources: [u64; SOURCES],
+    jobs: u64,
+) {
+    record_opt(c, l, dst, budget, sources, jobs, true, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn record_opt(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
     sources: [u64; SOURCES],
     jobs: u64,
+    uav_wait: bool,
+    uav_targets: Option<&[&ID3D12Resource]>,
 ) {
+    let mut first_buf: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(SOURCES + 2);
+    if uav_wait {
+        if let Some(targets) = uav_targets {
+            let mut seen: [usize; SOURCES + 1] = [0; SOURCES + 1];
+            let mut seen_len = 0usize;
+            for &r in targets {
+                let raw = windows::core::Interface::as_raw(r) as usize;
+                if !seen[..seen_len].contains(&raw) {
+                    if seen_len < seen.len() {
+                        seen[seen_len] = raw;
+                        seen_len += 1;
+                    }
+                    first_buf.push(uav_barrier_of(r));
+                }
+            }
+        } else {
+            first_buf.push(uav_barrier());
+        }
+    }
+    first_buf.push(transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
     let after = transition(
         dst,
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -277,10 +312,7 @@ pub(super) fn record(
     // SAFETY: an open list; our root signature and pipeline; live buffers:
     // the sources and the table are read in the common state (promoted).
     unsafe {
-        l.ResourceBarrier(&[
-            uav_barrier(),
-            transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-        ]);
+        l.ResourceBarrier(&first_buf);
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         for (i, source) in sources.into_iter().enumerate() {

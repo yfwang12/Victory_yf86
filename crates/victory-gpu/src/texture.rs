@@ -1430,6 +1430,11 @@ impl Staging {
         (self.memory as usize, self.read)
     }
 
+    /// Whether this staging buffer is a one-shot upload (never refreshed again).
+    pub(crate) fn is_once(&self) -> bool {
+        self.once.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// The title's level and the array slice of the staging buffer's part
     /// `i`.
     fn part(&self, i: usize) -> (u32, u32) {
@@ -1488,20 +1493,34 @@ impl Staging {
         if alone && !exact && last.hash.is_some() {
             return 0;
         }
-        if !alone && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false)) {
-            if !exact && last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
-                return 0;
-            }
-            last.asked = now;
-            // Read through the copy, which stands unmapped pages: memory of
-            // big pools is too slow to ask page by page.
-            with_read(size, |read| {
-                crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                self.detile(read);
+        let is_view = !alone
+            && (crate::watch::published(start, start + size)
+                || waited(1, || crate::watch::is_view_region(start, start + size)));
+        if !alone && !is_view {
+            let watched = waited(1, || {
+                crate::watch::unchanged_since(start, start + size, last.asked, false)
+                    .or_else(|| {
+                        crate::watch::writes(start, start + size, false).map(|(now, written)| {
+                            let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
+                            (now, unwritten)
+                        })
+                    })
             });
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
-            return size;
+            if let Some((now, unwritten)) = watched {
+                if !exact && unwritten {
+                    return 0;
+                }
+                last.asked = now;
+                // Read through the copy, which stands unmapped pages: memory of
+                // big pools is too slow to ask page by page.
+                with_read(size, |read| {
+                    crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                    self.detile(read);
+                });
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
+                return size;
+            }
         }
         // View memory has no write-watch, and a texture there was hashed
         // whole at every check: 229 MB and 51 ms a frame in a gameplay view
@@ -1518,15 +1537,28 @@ impl Staging {
         let mut blind = false;
         if !alone
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
-            && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
+            && let Some((now, unwritten)) = waited(1, || {
+                crate::watch::unchanged_since(start, start + size, last.asked, true).or_else(|| {
+                    crate::watch::writes(start, start + size, true).map(|(now, written)| {
+                        let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
+                        (now, unwritten)
+                    })
+                })
+            })
         {
-            const HASH_EVERY: u64 = 8;
-            let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
+            static HASH_EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+            let hash_every = *HASH_EVERY.get_or_init(|| {
+                std::env::var("VICTORY_TEXTURE_HASH_EVERY")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .filter(|&n| n > 0)
+                    .unwrap_or(64)
+            });
             last.asked = now;
             let frame = crate::frame::current();
             let turn = frame
                 .wrapping_add((start >> 16) as u64)
-                .is_multiple_of(HASH_EVERY);
+                .is_multiple_of(hash_every);
             // A texture starts hot: one written that way from its first
             // frames on changes before the hash has ever caught it.
             if last.hot_until == 0 {

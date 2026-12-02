@@ -172,12 +172,14 @@ fn with_state_on(
 ) {
     let Some(list) = list else { return };
     #[cfg(feature = "diagnostics")]
-    let started = std::time::Instant::now();
+    let started = crate::copystat::hot_diag().then(std::time::Instant::now);
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
     f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
     #[cfg(feature = "diagnostics")]
-    crate::copystat::recorded(started);
+    if let Some(started) = started {
+        crate::copystat::recorded(started);
+    }
 }
 
 /// Work of ours at a place in a title list (DLSS in place of the title's
@@ -211,6 +213,7 @@ pub(crate) fn external(this: This, work: External) -> bool {
 fn run_external(this: This, work: External) {
     with_state(this, |host, state| {
         if work(host) {
+            host.mark_uav_dirty();
             state.replay(host);
         }
     });
@@ -275,8 +278,14 @@ impl Detached {
 
     /// Releases this list's dynamic descriptor slots once its GPU submission
     /// has completed, without waiting for the full `bury_lag` allocator delay.
+    #[allow(dead_code)]
     pub(crate) fn release_tables(&mut self) {
         self._state.tables_done();
+    }
+
+    /// Collects this list's dynamic descriptor slots into `out` for batched release.
+    pub(crate) fn take_tables(&mut self, out: &mut Vec<(usize, u64, u32, u32)>) {
+        self._state.take_tables(out);
     }
 }
 
@@ -341,24 +350,42 @@ fn fresh_list() -> Option<crate::host::HostList> {
 /// kept for [`fresh_list`].
 #[cfg(windows)]
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
-    if !pools() {
+    if !pools() || lists.is_empty() {
         return;
     }
+    let mut was_ran = vec![false; lists.len()];
+    for &i in ran {
+        if let Some(slot) = was_ran.get_mut(i) {
+            *slot = true;
+        }
+    }
+    let mut room = {
+        let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        IDLE_MOST.0.saturating_sub(idle.0.len())
+    };
+    let mut ready: Vec<Idle> = Vec::with_capacity(room.min(lists.len()));
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
-        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if !was_ran[i] || room == 0 {
             continue;
         }
         // As the title's reset does: what the list kept for its commands
         // goes, its allocators stay.
         host.reset();
         let bytes = host.scratch_kept();
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes));
-            idle.1 += bytes;
+        ready.push(Idle(host, bytes));
+        room -= 1;
+    }
+    if ready.is_empty() {
+        return;
+    }
+    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    for item in ready {
+        if idle.0.len() < IDLE_MOST.0 && idle.1 + item.1 <= IDLE_MOST.1 {
+            idle.1 += item.1;
+            idle.0.push(item);
         }
     }
 }
@@ -873,6 +900,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
         if !host.is_empty() {
+            let has_global_uav = host.iter().any(|b| b.kind == 2 && b.first.is_null());
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
             // SAFETY: the same layout; borrowed resource pointers, never
@@ -885,6 +913,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             };
             // SAFETY: an open list and live resources.
             unsafe { list.list.ResourceBarrier(host) };
+            if has_global_uav {
+                list.clear_uav_dirty();
+            }
         }
     }
     0
@@ -987,30 +1018,21 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             if unlike(dst, src) {
                 return;
             }
-            // Two title textures over the same memory have one host
-            // texture between them: the copy would be of that texture onto
-            // itself, which the host does not allow, and it would change
-            // nothing. It was recorded all the same, with the texture left
-            // in the source state as the copy's destination (run 205's
-            // debug layer: "CopyResource with its destination in the
-            // COPY_SOURCE state", 37 times, a 2560x1440 depth texture).
-            // Only the two state changes and the copy are left out: what
-            // is noted of the textures stays as it was. After
-            // triippywhale 6e502b3b.
             let same = windows::core::Interface::as_raw(to) == windows::core::Interface::as_raw(from);
             // A source the title fills itself is uploaded first (upstream
             // PR #671): a copy read whatever the host texture held.
             if crate::texture::title_written(from) {
                 crate::texture::upload(list, src, from);
             }
-            // Depth textures shaders also write: what they wrote, first.
-            list.twin_use(dst, false, true);
-            list.twin_use(src, false, false);
-            // A destination made level by level gets its levels' memory
-            // ahead of this list (`crate::tiles`).
-            crate::texture::card_writes(list, dst, to, None);
-            crate::texture::host_written(dst);
+            // A whole-resource copy onto the same host texture writes no
+            // texels. Keep any source upload, but leave the depth twin and
+            // destination ownership exactly as their last real writer left them.
             if same {
+                // A distinct guest name may observe an already GPU-written
+                // source. Its host content cannot be reconstructed from RAM.
+                if dst != src && crate::texture::host_wrote(src as usize) {
+                    crate::texture::host_written(dst);
+                }
                 SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| {
@@ -1022,6 +1044,13 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                 });
                 return;
             }
+            // Depth textures shaders also write: what they wrote, first.
+            list.twin_use(dst, false, true);
+            list.twin_use(src, false, false);
+            // A destination made level by level gets its levels' memory
+            // ahead of this list (`crate::tiles`).
+            crate::texture::card_writes(list, dst, to, None);
+            crate::texture::host_written(dst);
             ensure_state(list, dst, COPY_DEST);
             ensure_state(list, src, COPY_SOURCE);
             #[cfg(feature = "diagnostics")]
@@ -1257,6 +1286,10 @@ extern "system" fn copy_texture_region(
                 host_box,
             )
         };
+        #[cfg(feature = "diagnostics")]
+        if let Some(frame) = crate::capture::scene::selected() {
+            crate::capture::scene::record(frame, list, dst.resource as usize, "copy_after", "CopyTextureRegion");
+        }
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
@@ -1402,7 +1435,13 @@ extern "system" fn resolve(
                     format,
                     D3D12_RESOLVE_MODE_AVERAGE,
                 );
+            } else {
+                return;
             }
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some(frame) = crate::capture::scene::selected() {
+            crate::capture::scene::record(frame, list, dst as usize, "resolve_after", "ResolveSubresource");
         }
     }
     #[cfg(not(windows))]
@@ -1457,6 +1496,10 @@ extern "system" fn clear_rtv(
                 )]);
             }
             list.list.ClearRenderTargetView(rtv, color, rects);
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some(frame) = crate::capture::scene::selected() {
+            crate::capture::scene::record(frame, list, record.resource as usize, "clear_after", "ClearRenderTargetView");
         }
     }
     #[cfg(not(windows))]
@@ -1634,6 +1677,10 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
     {
         with_state(this, |_, state| state.synced());
         if let Some(list) = host_list(this) {
+            if !list.take_uav_dirty() {
+                UAV_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             #[cfg(feature = "diagnostics")]
             {
@@ -1651,6 +1698,7 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
                         "a pipeline sync"
                     );
                 }
+                BARRIER_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
             }
             // SAFETY: the same layout; no resource named.
@@ -2202,33 +2250,400 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
     wait_for(this, address, comparison, reference, true);
 }
 
-/// The enhanced barriers `(group count, groups)`: buffer, texture and
-/// global barriers with layouts instead of states. Every host use of a
-/// title texture (clears, copies) moves its host copy to the state it needs
-/// first, so only their ordering matters: one barrier on every shader
-/// write (the title's buffer barriers order compute passes).
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+/// Redundant global `UAV(None)` barriers skipped by `HostList::uav_dirty`
+/// across `barrier_groups`, `sync`, and indirect clamps since the last report.
+#[cfg(windows)]
+pub(crate) static UAV_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Enhanced-barrier breakdown: `[filtered_tex_non_uav, filtered_other_non_uav, emitted_groups_global, emitted_sync, emitted_groups_per_res]`.
+#[cfg(windows)]
+pub(crate) static BARRIER_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Whether targeted per-resource `UAV(Some(res))` barriers are emitted for
+/// texture/buffer enhanced barriers and indirect clamps instead of global
+/// `UAV(None)` with `uav_dirty` deduplication (`VICTORY_PER_RESOURCE_UAV=1`
+/// to enable; off by default because NVIDIA D3D12 legacy UAV barriers stall
+/// globally regardless of `pResource`, so global `uav_dirty` dedup skips ~155
+/// more redundant stalls/frame).
+#[cfg(windows)]
+pub(crate) fn per_resource_uav_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PER_RESOURCE_UAV").is_some_and(|v| v == "1"))
+}
+
+/// Diagnostics: sampled enhanced-barrier `(kind, sync_before, sync_after, access_before, access_after, class)`
+/// pattern counts, drained on the periodic thin report.
+#[cfg(all(windows, feature = "diagnostics"))]
+static BARRIER_PATTERNS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(u32, u32, u32, u32, u32, u8), u64>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn take_barrier_patterns() -> Vec<((u32, u32, u32, u32, u32, u8), u64)> {
+    let mut map = BARRIER_PATTERNS.lock().unwrap_or_else(|e| e.into_inner());
+    if map.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<_> = map.drain().collect();
+    out.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+    out
+}
+
+#[cfg(windows)]
+fn enhanced_barrier_filter_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ENHANCED_BARRIER_FILTER").is_none_or(|v| v != "0"))
+}
+
+/// Inspects a title `D3D12_BARRIER_GROUP` array safely while the caller's memory
+/// is live. Returns:
+/// - `0`: pure non-hazard texture barriers (no-access / sync-none / read-to-read / pure RTV<->SRV / DSV->DSV)
+/// - `1`: pure non-hazard global/buffer barriers (no-access / sync-none / read-to-read)
+/// - `2`: requires a global host `UAV(None)` barrier
+#[cfg(windows)]
+pub(crate) fn classify_barrier_groups(count: u32, groups: *const u8) -> u8 {
+    let (class, _, _) = classify_barrier_groups_resources(count, groups);
+    if class == 3 { 2 } else { class }
+}
+
+/// As [`classify_barrier_groups`], additionally returning `class = 3` with up
+/// to 8 unique title resource pointers (`pResource`) when every hazard barrier
+/// in `groups` is a texture (`kind == 1`) or buffer (`kind == 2`) barrier
+/// naming a specific resource so the host can emit targeted `UAV(Some(res))`
+/// barriers instead of a full-GPU `UAV(None)` pipeline drain.
+#[cfg(windows)]
+pub(crate) fn classify_barrier_groups_resources(count: u32, groups: *const u8) -> (u8, usize, [u64; 8]) {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+        D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+        D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_RESOLVE_DEST, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        D3D12_BARRIER_ACCESS_STREAM_OUTPUT, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        D3D12_BARRIER_ACCESS_VIDEO_DECODE_WRITE, D3D12_BARRIER_ACCESS_VIDEO_ENCODE_WRITE,
+        D3D12_BARRIER_ACCESS_VIDEO_PROCESS_WRITE, D3D12_BARRIER_GROUP, D3D12_BARRIER_SYNC_NONE, D3D12_BUFFER_BARRIER,
+        D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER,
+    };
+    const ACCESS_COMMON: u32 = D3D12_BARRIER_ACCESS_COMMON.0 as u32;
+    const ACCESS_NO_ACCESS: u32 = D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32;
+    const ACCESS_RENDER_TARGET: u32 = D3D12_BARRIER_ACCESS_RENDER_TARGET.0 as u32;
+    const ACCESS_DEPTH_STENCIL_WRITE: u32 = D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0 as u32;
+    const ACCESS_SHADER_RESOURCE: u32 = D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32;
+    const SYNC_NONE: u32 = D3D12_BARRIER_SYNC_NONE.0 as u32;
+    const WRITE_MASK: u32 = (D3D12_BARRIER_ACCESS_RENDER_TARGET.0 as u32)
+        | (D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32)
+        | (D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0 as u32)
+        | (D3D12_BARRIER_ACCESS_STREAM_OUTPUT.0 as u32)
+        | (D3D12_BARRIER_ACCESS_COPY_DEST.0 as u32)
+        | (D3D12_BARRIER_ACCESS_RESOLVE_DEST.0 as u32)
+        | (D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0 as u32)
+        | (D3D12_BARRIER_ACCESS_VIDEO_DECODE_WRITE.0 as u32)
+        | (D3D12_BARRIER_ACCESS_VIDEO_PROCESS_WRITE.0 as u32)
+        | (D3D12_BARRIER_ACCESS_VIDEO_ENCODE_WRITE.0 as u32);
+    const fn valid_layout(v: u32) -> bool {
+        v <= 32 || v == u32::MAX
+    }
+    let mut res_out = [0u64; 8];
+    let mut res_len = 0usize;
+    if count == 0 {
+        return (0, 0, res_out);
+    }
+    if !enhanced_barrier_filter_on() || groups.is_null() || count > 64 {
+        return (2, 0, res_out);
+    }
+    let group_stride = size_of::<D3D12_BARRIER_GROUP>();
+    let global_stride = size_of::<D3D12_GLOBAL_BARRIER>();
+    let tex_stride = size_of::<D3D12_TEXTURE_BARRIER>();
+    let buf_stride = size_of::<D3D12_BUFFER_BARRIER>();
+    let collect_res = per_resource_uav_on();
+    let mut saw_non_tex = false;
+    let mut needs_uav = false;
+    let mut needs_global = false;
+    let mut hdr = [0u8; 16];
+    let mut words = [0u8; 32];
+    #[cfg(feature = "diagnostics")]
+    let mut sampled: Option<(u32, u32, u32, u32, u32)> = None;
+    for g in 0..count as usize {
+        let g_ptr = groups.wrapping_add(g * group_stride);
+        if !crate::host::read_into(g_ptr, &mut hdr) {
+            return (2, 0, res_out);
+        }
+        let kind = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let num = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        let ptr = u64::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15]]);
+        if num == 0 {
+            continue;
+        }
+        if ptr == 0 || num > 256 || kind > 2 {
+            return (2, 0, res_out);
+        }
+        let (stride, read_len) = match kind {
+            0 => (global_stride, 16),
+            1 => (tex_stride, 32),
+            2 => (buf_stride, 24),
+            _ => return (2, 0, res_out),
+        };
+        if kind != 1 {
+            saw_non_tex = true;
+        }
+        for b in 0..num as usize {
+            let b_ptr = (ptr as *const u8).wrapping_add(b * stride);
+            if !crate::host::read_into(b_ptr, &mut words[..read_len]) {
+                return (2, 0, res_out);
+            }
+            let sync_before = u32::from_le_bytes([words[0], words[1], words[2], words[3]]);
+            let sync_after = u32::from_le_bytes([words[4], words[5], words[6], words[7]]);
+            let access_before = u32::from_le_bytes([words[8], words[9], words[10], words[11]]);
+            let access_after = u32::from_le_bytes([words[12], words[13], words[14], words[15]]);
+            if kind == 1 {
+                let layout_before = u32::from_le_bytes([words[16], words[17], words[18], words[19]]);
+                let layout_after = u32::from_le_bytes([words[20], words[21], words[22], words[23]]);
+                if !valid_layout(layout_before) || !valid_layout(layout_after) {
+                    return (2, 0, res_out);
+                }
+            }
+            let is_nop = sync_before == SYNC_NONE
+                || access_before == ACCESS_NO_ACCESS
+                || sync_after == SYNC_NONE
+                || access_after == ACCESS_NO_ACCESS;
+            if is_nop {
+                #[cfg(feature = "diagnostics")]
+                if sampled.is_none() {
+                    sampled = Some((kind, sync_before, sync_after, access_before, access_after));
+                }
+                continue;
+            }
+            // Pure non-UAV texture transitions (RTV<->SRV and DSV_WRITE->DSV_WRITE)
+            // are already tracked by Victory's per-texture `ensure_state` transitions
+            // and ROP ordering; a global `UAV(None)` barrier does not synchronize
+            // RTV/DSV caches and only stalls unrelated compute work.
+            let non_uav_tex = kind == 1
+                && ((access_before == ACCESS_RENDER_TARGET && access_after == ACCESS_SHADER_RESOURCE)
+                    || (access_before == ACCESS_SHADER_RESOURCE && access_after == ACCESS_RENDER_TARGET)
+                    || (access_before == ACCESS_DEPTH_STENCIL_WRITE
+                        && access_after == ACCESS_DEPTH_STENCIL_WRITE));
+            if non_uav_tex {
+                #[cfg(feature = "diagnostics")]
+                if sampled.is_none() {
+                    sampled = Some((kind, sync_before, sync_after, access_before, access_after));
+                }
+                continue;
+            }
+            let hazard = access_before == ACCESS_COMMON
+                || access_after == ACCESS_COMMON
+                || (access_before & WRITE_MASK) != 0
+                || (access_after & WRITE_MASK) != 0;
+            if hazard {
+                needs_uav = true;
+                #[cfg(feature = "diagnostics")]
+                if sampled.is_none() {
+                    sampled = Some((kind, sync_before, sync_after, access_before, access_after));
+                }
+                if !collect_res || kind == 0 {
+                    needs_global = true;
+                    break;
+                }
+                let res_ptr = if kind == 1 {
+                    u64::from_le_bytes([words[24], words[25], words[26], words[27], words[28], words[29], words[30], words[31]])
+                } else {
+                    u64::from_le_bytes([words[16], words[17], words[18], words[19], words[20], words[21], words[22], words[23]])
+                };
+                if res_ptr == 0 {
+                    needs_global = true;
+                    break;
+                }
+                if !res_out[..res_len].contains(&res_ptr) {
+                    if res_len < res_out.len() {
+                        res_out[res_len] = res_ptr;
+                        res_len += 1;
+                    } else {
+                        needs_global = true;
+                        break;
+                    }
+                }
+            }
+            #[cfg(feature = "diagnostics")]
+            if sampled.is_none() {
+                sampled = Some((kind, sync_before, sync_after, access_before, access_after));
+            }
+        }
+        if needs_global {
+            break;
+        }
+    }
+    let class = if needs_uav {
+        if !needs_global && res_len > 0 { 3 } else { 2 }
+    } else if saw_non_tex {
+        1
+    } else {
+        0
+    };
+    #[cfg(feature = "diagnostics")]
+    if let Some((kind, sb, sa, ab, aa)) = sampled {
+        if let Ok(mut map) = BARRIER_PATTERNS.try_lock() {
+            if map.len() < 128 || map.contains_key(&(kind, sb, sa, ab, aa, class)) {
+                *map.entry((kind, sb, sa, ab, aa, class)).or_insert(0) += 1;
+            }
+        }
+    }
+    (class, if class == 3 { res_len } else { 0 }, res_out)
+}
+
+/// Applies an already-classified enhanced barrier group call (`class`: 0 = pure
+/// non-hazard texture, 1 = pure non-hazard global/buffer, 2 = global UAV wait,
+/// 3 = targeted per-resource UAV waits on `resources`).
+#[cfg(windows)]
+pub(crate) fn barrier_groups_with_resources(this: This, count: u32, class: u8, resources: &[u64]) {
+    if count == 0 {
+        return;
+    }
+    // Always notify `State::synced()` so indirect batching knows argument memory
+    // may have been synchronized, even when the host UAV barrier is filtered.
+    with_state(this, |_, state| state.synced());
+    if class < 2 {
+        BARRIER_STATS[usize::from(class)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
+    let Some(list) = host_list(this) else {
+        return;
+    };
+    if class == 3 && per_resource_uav_on() && !resources.is_empty() {
+        if !list.is_uav_dirty() {
+            UAV_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_UAV_BARRIER,
+            ID3D12Resource,
+        };
+        use windows::core::Interface;
+        let mut owners: Vec<ID3D12Resource> = Vec::with_capacity(resources.len());
+        let mut raw_seen: [usize; 8] = [0; 8];
+        let mut raw_len = 0usize;
+        let mut all_resolved = true;
+        for &ptr in resources {
+            let res_this = ptr as This;
+            if !crate::resource::is_resource(res_this) {
+                all_resolved = false;
+                break;
+            }
+            if let Some(copy) = crate::resource::host_copy(res_this) {
+                // Depth textures with colour twins or non-UAV textures fall back
+                // safely to a global UAV barrier.
+                if copy.flags() & (D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 as u32) == 0
+                    || crate::resource::twin_resource(res_this).is_some()
+                    || crate::resource::twin_plane_resource(res_this).is_some()
+                {
+                    all_resolved = false;
+                    break;
+                }
+                let raw = copy.texture.as_raw() as usize;
+                if !raw_seen[..raw_len].contains(&raw) {
+                    if raw_len >= raw_seen.len() {
+                        all_resolved = false;
+                        break;
+                    }
+                    raw_seen[raw_len] = raw;
+                    raw_len += 1;
+                    owners.push(copy.texture.clone());
+                }
+            } else if let Some((data, len)) = crate::resource::buffer_bytes(res_this) {
+                let Some(shadow) = crate::shadow::find(data as u64, len) else {
+                    all_resolved = false;
+                    break;
+                };
+                // SAFETY: live shadow buffer.
+                let flags = unsafe { shadow.buffer.GetDesc() }.Flags.0;
+                if flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
+                    all_resolved = false;
+                    break;
+                }
+                let raw = shadow.buffer.as_raw() as usize;
+                if !raw_seen[..raw_len].contains(&raw) {
+                    if raw_len >= raw_seen.len() {
+                        all_resolved = false;
+                        break;
+                    }
+                    raw_seen[raw_len] = raw;
+                    raw_len += 1;
+                    owners.push(shadow.buffer.clone());
+                }
+            } else {
+                all_resolved = false;
+                break;
+            }
+        }
+        if all_resolved && !owners.is_empty() {
+            BARRIER_STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            {
+                crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
+                if crate::copystat::barrier_test() & 1 != 0 {
+                    return;
+                }
+            }
+            let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(owners.len());
+            for owner in &owners {
+                list.keep(owner);
+                barriers.push(D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                            // SAFETY: borrowed from `owners` kept live across `ResourceBarrier`
+                            // and never dropped (ManuallyDrop).
+                            pResource: std::mem::ManuallyDrop::new(Some(unsafe {
+                                std::mem::transmute_copy::<ID3D12Resource, ID3D12Resource>(owner)
+                            })),
+                        }),
+                    },
+                });
+            }
+            // SAFETY: open list; all resources in `barriers` are live UAV resources in `owners`.
+            unsafe { list.list.ResourceBarrier(&barriers) };
+            // Do NOT clear `list.uav_dirty`: unrelated UAVs were not flushed.
+            return;
+        }
+    }
+    if !list.take_uav_dirty() {
+        UAV_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
+    BARRIER_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
-    #[cfg(all(windows, feature = "diagnostics"))]
-    if count > 0 {
+    #[cfg(feature = "diagnostics")]
+    {
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
         if crate::copystat::barrier_test() & 1 != 0 {
             return;
         }
     }
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+    // SAFETY: the same layout; no resource named.
+    let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+    // SAFETY: an open list.
+    unsafe { list.list.ResourceBarrier(&[barrier]) };
+}
+
+/// Applies an already-classified enhanced barrier group call without resource list.
+#[cfg(windows)]
+pub(crate) fn barrier_groups_classified(this: This, count: u32, class: u8) {
+    barrier_groups_with_resources(this, count, class, &[]);
+}
+
+/// The enhanced barriers `(group count, groups)`: buffer, texture and
+/// global barriers with layouts instead of states. Every host use of a
+/// title texture (clears, copies) moves its host copy to the state it needs
+/// first, so only their ordering matters: per-resource UAV barriers where
+/// every hazard names a known host UAV resource, falling back to a global
+/// UAV barrier otherwise.
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     #[cfg(windows)]
-    if count > 0
-        && let Some(list) = host_list(this)
     {
-        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-        with_state(this, |_, state| state.synced());
-        // SAFETY: the same layout; no resource named.
-        let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-        // SAFETY: an open list.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        let (class, len, res) = classify_barrier_groups_resources(count, groups);
+        barrier_groups_with_resources(this, count, class, &res[..len]);
     }
     #[cfg(not(windows))]
-    let _ = (this, count);
+    let _ = (this, count, groups);
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and
@@ -2452,6 +2867,42 @@ mod tests {
     use super::*;
     use crate::object::slot;
 
+    #[cfg(windows)]
+    #[test]
+    fn self_copy_preserves_a_pending_material_depth_writer() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_SAMPLE_DESC};
+
+        if crate::host::host().is_none() { return; }
+        let null = std::ptr::null();
+        let mut allocator = null;
+        let mut list = null;
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list), S_OK);
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 4, Height: 4,
+            DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_D24_UNORM_S8_UINT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut depth = null;
+        // The guest's committed-resource entry point accepts native-layout descriptions.
+        assert_eq!(crate::resource::create_committed(null, (&raw const heap).cast(), 0,
+            (&raw const desc).cast(), 0x10, null.cast(), &crate::resource::PAGEABLE_IIDS[0], &mut depth), S_OK);
+        let recording = host_list_held(list).unwrap();
+        assert!(recording.twin_use(depth, true, true));
+        recording.twins_written();
+        let before = recording.epoch();
+        assert!(!crate::texture::host_wrote(depth as usize));
+        copy_resource(list, depth, depth);
+        assert_eq!(recording.epoch(), before, "a skipped copy consumed or replaced the preceding writer");
+        assert!(!crate::texture::host_wrote(depth as usize));
+        let release = |o| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        for object in [list, depth, allocator] { assert_eq!(release(object), 0); }
+    }
+
     #[test]
     fn every_inline_command_falls_back_to_the_table() {
         let null = std::ptr::null();
@@ -2516,5 +2967,130 @@ mod tests {
         for object in [buffer, list, allocator] {
             assert_eq!(release(object), 0);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn classify_barrier_groups_filters_non_uav_and_preserves_uav() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_NO_ACCESS,
+            D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_LAYOUT,
+            D3D12_BARRIER_SYNC, D3D12_BARRIER_TYPE_BUFFER, D3D12_BARRIER_TYPE_TEXTURE, D3D12_BUFFER_BARRIER,
+            D3D12_TEXTURE_BARRIER,
+        };
+        let make_tex_grp = |t: &D3D12_TEXTURE_BARRIER| D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: t },
+        };
+        let make_buf_grp = |b: &D3D12_BUFFER_BARRIER| D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: b },
+        };
+
+        // 1. Pure read-to-read texture transition (SRV -> SRV): filtered as class 0.
+        let mut tex = D3D12_TEXTURE_BARRIER::default();
+        tex.SyncBefore = D3D12_BARRIER_SYNC(0x40);
+        tex.SyncAfter = D3D12_BARRIER_SYNC(0x1000);
+        tex.AccessBefore = D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
+        tex.AccessAfter = D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
+        tex.LayoutBefore = D3D12_BARRIER_LAYOUT(4);
+        tex.LayoutAfter = D3D12_BARRIER_LAYOUT(6);
+        let grp = make_tex_grp(&tex);
+        assert_eq!(classify_barrier_groups(1, (&raw const grp).cast()), 0);
+
+        // 2. Texture barrier with AccessBefore = UAV (0x10): must emit UAV wait (class 2).
+        tex.AccessBefore = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+        let grp = make_tex_grp(&tex);
+        assert_eq!(classify_barrier_groups(1, (&raw const grp).cast()), 2);
+
+        // 3. WAR texture barrier (AccessBefore = SRV, AccessAfter = UAV 0x10): must emit UAV wait (class 2).
+        tex.AccessBefore = D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
+        tex.AccessAfter = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+        let grp = make_tex_grp(&tex);
+        assert_eq!(classify_barrier_groups(1, (&raw const grp).cast()), 2);
+
+        // 4. Texture barrier with AccessBefore = RT (0x8) -> SRV or DSV_WRITE -> DSV_WRITE:
+        // pure non-UAV transitions already handled by `ensure_state` / ROP order (class 0).
+        tex.AccessBefore = D3D12_BARRIER_ACCESS_RENDER_TARGET;
+        tex.AccessAfter = D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
+        let grp = make_tex_grp(&tex);
+        assert_eq!(classify_barrier_groups(1, (&raw const grp).cast()), 0);
+        tex.AccessBefore = D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE;
+        tex.AccessAfter = D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE;
+        let grp = make_tex_grp(&tex);
+        assert_eq!(classify_barrier_groups(1, (&raw const grp).cast()), 0);
+        // RT -> UAV still involves a UAV access and conservatively emits class 2.
+        tex.AccessBefore = D3D12_BARRIER_ACCESS_RENDER_TARGET;
+        tex.AccessAfter = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+        let grp = make_tex_grp(&tex);
+        assert_eq!(classify_barrier_groups(1, (&raw const grp).cast()), 2);
+
+        // 5. Texture barrier with bogus LayoutBefore -> conservative fallback (class 2).
+        tex.AccessBefore = D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
+        tex.LayoutBefore = D3D12_BARRIER_LAYOUT(0x1234);
+        let grp = make_tex_grp(&tex);
+        assert_eq!(classify_barrier_groups(1, (&raw const grp).cast()), 2);
+
+        // 6. Buffer barrier with AccessBefore = NO_ACCESS (0x8000_0000): filtered as class 1.
+        let mut buf = D3D12_BUFFER_BARRIER::default();
+        buf.SyncBefore = D3D12_BARRIER_SYNC(0x1000);
+        buf.SyncAfter = D3D12_BARRIER_SYNC(0x1000);
+        buf.AccessBefore = D3D12_BARRIER_ACCESS_NO_ACCESS;
+        buf.AccessAfter = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+        let grp = make_buf_grp(&buf);
+        assert_eq!(classify_barrier_groups(1, (&raw const grp).cast()), 1);
+
+        // 7. Buffer barrier with AccessBefore = UAV (0x10): must emit UAV wait (class 2).
+        buf.AccessBefore = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+        buf.AccessAfter = D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
+        let grp = make_buf_grp(&buf);
+        assert_eq!(classify_barrier_groups(1, (&raw const grp).cast()), 2);
+
+        // 8. Buffer barrier WAR (AccessBefore = SRV -> AccessAfter = UAV 0x10): must emit UAV wait (class 2).
+        buf.AccessBefore = D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
+        buf.AccessAfter = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+        let grp = make_buf_grp(&buf);
+        assert_eq!(classify_barrier_groups(1, (&raw const grp).cast()), 2);
+
+        // 9. W14-5: SRV -> RT (0x80 -> 0x8) is a pure non-UAV transition -> class 0.
+        tex.LayoutBefore = D3D12_BARRIER_LAYOUT(4);
+        tex.LayoutAfter = D3D12_BARRIER_LAYOUT(6);
+        tex.AccessBefore = D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
+        tex.AccessAfter = D3D12_BARRIER_ACCESS_RENDER_TARGET;
+        let grp = make_tex_grp(&tex);
+        assert_eq!(classify_barrier_groups_resources(1, (&raw const grp).cast()), (0, 0, [0; 8]));
+
+        // 10. W14-5/W15-4: UAV barrier with concrete non-null pResource returns
+        // class 3 + pointer when `per_resource_uav_on()`, or class 2 (global
+        // UAV with `uav_dirty` dedup) by default.
+        let fake_tex: u64 = 0x0000_1234_5678_0000;
+        let fake_buf: u64 = 0x0000_1234_5679_0000;
+        tex.AccessBefore = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+        tex.AccessAfter = D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
+        tex.pResource = unsafe { std::mem::transmute(fake_tex) };
+        let grp = make_tex_grp(&tex);
+        let (cls, n, res) = classify_barrier_groups_resources(1, (&raw const grp).cast());
+        if per_resource_uav_on() {
+            assert_eq!((cls, n, res[0]), (3, 1, fake_tex));
+        } else {
+            assert_eq!((cls, n, res[0]), (2, 0, 0));
+        }
+        // Avoid dropping a fake COM pointer.
+        std::mem::forget(tex.pResource);
+
+        buf.AccessBefore = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+        buf.AccessAfter = D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
+        buf.pResource = unsafe { std::mem::transmute(fake_buf) };
+        let grp = make_buf_grp(&buf);
+        let (cls, n, res) = classify_barrier_groups_resources(1, (&raw const grp).cast());
+        if per_resource_uav_on() {
+            assert_eq!((cls, n, res[0]), (3, 1, fake_buf));
+        } else {
+            assert_eq!((cls, n, res[0]), (2, 0, 0));
+        }
+        std::mem::forget(buf.pResource);
     }
 }

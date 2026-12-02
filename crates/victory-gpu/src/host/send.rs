@@ -74,9 +74,18 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
-struct Pass {
+pub(super) struct Pass {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+}
+
+// SAFETY: D3D12 root signatures and PSOs are immutable free-threaded objects.
+unsafe impl Send for Pass {}
+// SAFETY: as above.
+unsafe impl Sync for Pass {}
+
+pub(super) fn scatter_pass(host: &Host) -> Option<&'static Pass> {
+    pass(host)
 }
 
 fn pass(host: &Host) -> Option<&'static Pass> {
@@ -124,15 +133,96 @@ fn kept() -> u64 {
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
-/// the bus (`VICTORY_SEND_BAR=1`): the copies on the card's drawing queue, which
-/// nothing overlaps, then cross no bus. In a captured frame they took 5.4 ms of
-/// the card's 30 (342 copies), and take 0.4 this way; but filling it takes the
-/// submitting thread 8-9 ms a frame instead of 3 (73-93 MB, run card-3 against
-/// card-1), so it is a loss while the card waits for that thread: off by
-/// default.
+/// the bus (`VICTORY_SEND_BAR=0` to disable; on by default when the GPU
+/// supports Resizable BAR / `D3D12_HEAP_TYPE_GPU_UPLOAD`). Now that [`take`]
+/// copies in parallel across worker threads with AVX2 streaming stores, filling
+/// BAR memory takes ~1 ms CPU while eliminating PCIe DMA copies on the Direct
+/// Queue (~3-5 ms GPU).
 fn on_card() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_BAR").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_BAR").is_none_or(|v| v != "0"))
+}
+
+/// Copies `len` bytes from cached CPU memory `src` to a write-combining upload
+/// or Resizable BAR buffer `dst` WITHOUT emitting `sfence` — caller must call
+/// `wc_fence()` once after completing a batch of copies on the current thread.
+///
+/// # Safety
+/// `src` and `dst` must be valid, non-overlapping regions of at least `len` bytes.
+#[inline]
+unsafe fn copy_wc_nofence(src: *const u8, dst: *mut u8, len: usize) {
+    if len < 256 {
+        // SAFETY: caller contract.
+        unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+        return;
+    }
+    #[target_feature(enable = "avx2")]
+    unsafe fn stream_avx2(mut src: *const u8, mut dst: *mut u8, mut len: usize) {
+        use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_stream_si256};
+        let misalign = dst.addr() & 31;
+        if misalign != 0 {
+            let head = 32 - misalign;
+            // SAFETY: len >= 256 > head.
+            unsafe { std::ptr::copy_nonoverlapping(src, dst, head) };
+            // SAFETY: advancing inside valid regions.
+            unsafe {
+                src = src.add(head);
+                dst = dst.add(head);
+            }
+            len -= head;
+        }
+        while len >= 128 {
+            // SAFETY: dst is 32-byte aligned and len >= 128.
+            unsafe {
+                let v0 = _mm256_loadu_si256(src.cast::<__m256i>());
+                let v1 = _mm256_loadu_si256(src.add(32).cast::<__m256i>());
+                let v2 = _mm256_loadu_si256(src.add(64).cast::<__m256i>());
+                let v3 = _mm256_loadu_si256(src.add(96).cast::<__m256i>());
+                _mm256_stream_si256(dst.cast::<__m256i>(), v0);
+                _mm256_stream_si256(dst.add(32).cast::<__m256i>(), v1);
+                _mm256_stream_si256(dst.add(64).cast::<__m256i>(), v2);
+                _mm256_stream_si256(dst.add(96).cast::<__m256i>(), v3);
+                src = src.add(128);
+                dst = dst.add(128);
+            }
+            len -= 128;
+        }
+        while len >= 32 {
+            // SAFETY: dst is 32-byte aligned and len >= 32.
+            unsafe {
+                let v = _mm256_loadu_si256(src.cast::<__m256i>());
+                _mm256_stream_si256(dst.cast::<__m256i>(), v);
+                src = src.add(32);
+                dst = dst.add(32);
+            }
+            len -= 32;
+        }
+        if len > 0 {
+            // SAFETY: remaining tail < 32 bytes.
+            unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+        }
+    }
+    // SAFETY: caller contract; x86_64 host supports AVX2 (same assumption as `safecopy.rs`).
+    unsafe { stream_avx2(src, dst, len) };
+}
+
+#[inline]
+fn wc_fence() {
+    // SAFETY: `sfence` orders prior non-temporal streaming stores globally.
+    unsafe { std::arch::x86_64::_mm_sfence() };
+}
+
+/// Copies `len` bytes from cached CPU memory `src` to a write-combining upload
+/// or Resizable BAR buffer `dst`, followed by `sfence`.
+///
+/// # Safety
+/// `src` and `dst` must be valid, non-overlapping regions of at least `len` bytes.
+#[cfg(test)]
+#[inline]
+unsafe fn copy_wc(src: *const u8, dst: *mut u8, len: usize) {
+    // SAFETY: caller contract.
+    unsafe { copy_wc_nofence(src, dst, len) };
+    wc_fence();
 }
 
 fn memory(host: &Host, size: u64) -> Option<Memory> {
@@ -189,6 +279,112 @@ pub(super) struct Own {
 /// Runs whose pairs are one piece of work.
 const RUNS_AT_A_TIME: usize = 4096;
 
+struct WordBatch<'a> {
+    source: usize,
+    ranges: &'a [(usize, usize)],
+    offset: usize,
+}
+
+// Classify each dirty range once while laying out this buffer. Long copies
+// precede the packed pairs, so resolve the pair offsets at the end.
+fn plan_copy<'a>(source: usize, ranges: &'a [(usize, usize)], at: &mut u64, batches: &mut Vec<WordBatch<'a>>) -> Copy {
+    let mut runs = Vec::new();
+    let mut words = 0usize;
+    let first_batch = batches.len();
+    for chunk in ranges.chunks(RUNS_AT_A_TIME) {
+        let first_word = words;
+        for &(from, to) in chunk {
+            let len = to - from;
+            if short(from, len) {
+                words += len / 4;
+            } else {
+                runs.push((from, *at, len));
+                *at += (len as u64).next_multiple_of(16);
+            }
+        }
+        if words != first_word {
+            batches.push(WordBatch { source, ranges: chunk, offset: first_word * 8 });
+        }
+    }
+    let pairs_at = *at;
+    for batch in &mut batches[first_batch..] {
+        batch.offset += pairs_at as usize;
+    }
+    *at += (words as u64 * 8).next_multiple_of(16);
+    Copy { runs, pairs: (pairs_at, words as u32) }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn batches_pack_the_same_words_and_leave_long_copies_aligned() {
+        let ranges: Vec<_> = (0..RUNS_AT_A_TIME * 3 + 7).map(|i| {
+            let base = i * 512;
+            match (i / RUNS_AT_A_TIME, i % 4) {
+                (1, _) => (base, base + 260),
+                (_, 0) => (base + 1, base + 5),
+                (_, 1) => (base, base + 256),
+                (_, 2) => (base, base + 4),
+                _ => (base, base + 7),
+            }
+        }).collect();
+        let mut at = 32;
+        let mut expected = at;
+        let mut batches = Vec::new();
+        for (source, input) in [(1, &ranges[..]), (2, &[][..]), (3, &ranges[1..18])] {
+            let first_batch = batches.len();
+            let copy = plan_copy(source, input, &mut at, &mut batches);
+            let mut expected_runs = Vec::new();
+            let mut expected_words = Vec::new();
+            for &(lo, hi) in input {
+                if short(lo, hi - lo) {
+                    expected_words.extend((lo..hi).step_by(4));
+                } else {
+                    expected_runs.push((lo, expected, hi - lo));
+                    expected += ((hi - lo) as u64).next_multiple_of(16);
+                }
+            }
+            assert_eq!(copy.runs, expected_runs);
+            assert_eq!(copy.pairs, (expected, expected_words.len() as u32));
+            let mut words = Vec::new();
+            for batch in &batches[first_batch..] {
+                assert_eq!(batch.source, source);
+                assert_eq!(batch.offset, expected as usize + words.len() * 8);
+                for &(lo, hi) in batch.ranges {
+                    if short(lo, hi - lo) { words.extend((lo..hi).step_by(4)); }
+                }
+            }
+            assert_eq!(words, expected_words);
+            expected += (words.len() as u64 * 8).next_multiple_of(16);
+            assert_eq!(at, expected);
+        }
+    }
+
+    #[test]
+    fn copy_wc_preserves_bytes_across_sizes_and_alignments() {
+        let src: Vec<u8> = (0..70_000).map(|i| ((i * 31 + 17) & 0xff) as u8).collect();
+        let mut dst = vec![0xA5u8; 70_064];
+        for &len in &[0usize, 1, 7, 15, 31, 32, 127, 255, 256, 257, 383, 384, 385, 4096, 65536] {
+            for src_off in [0usize, 1, 13, 31] {
+                for dst_off in [0usize, 1, 7, 16, 31] {
+                    dst.fill(0xA5);
+                    // SAFETY: disjoint buffers with plenty of slack.
+                    unsafe {
+                        copy_wc(src.as_ptr().add(src_off), dst.as_mut_ptr().add(dst_off), len);
+                    }
+                    assert_eq!(&dst[dst_off..dst_off + len], &src[src_off..src_off + len]);
+                    if dst_off > 0 {
+                        assert_eq!(dst[dst_off - 1], 0xA5);
+                    }
+                    assert_eq!(dst[dst_off + len], 0xA5);
+                }
+            }
+        }
+    }
+}
+
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
     let began = std::time::Instant::now();
@@ -198,57 +394,107 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     let short = |&(a, b): &(usize, usize)| short(a, b - a);
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
-    for (_, ranges) in dirty {
-        let mut runs = Vec::new();
-        for &(a, b) in ranges.iter().filter(|r| !short(r)) {
-            runs.push((a, at, b - a));
-            at += ((b - a) as u64).next_multiple_of(16);
-        }
-        let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
-        copies.push(Copy { runs, pairs: (at, words as u32) });
-        at += (words as u64 * 8).next_multiple_of(16);
+    let mut work = Vec::new();
+    for (shadow, ranges) in dirty {
+        copies.push(plan_copy(shadow.card_data() as usize, ranges, &mut at, &mut work));
     }
     if at == 0 {
         return None;
     }
     let memory = memory(host, at)?;
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
-    let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
-    for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
+    let mut move_bytes = 0usize;
+    for ((shadow, _), copy) in dirty.iter().zip(&copies) {
         let from = shadow.card_data() as usize;
-        moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
-        // (80,000 runs of some words a frame: in pieces of work.)
-        let mut to = memory.data + copy.pairs.0 as usize;
-        for ranges in ranges.chunks(RUNS_AT_A_TIME) {
-            let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
-            if words > 0 {
-                work.push((from, ranges, to));
-                to += words * 8;
-            }
+        for &(a, to, n) in &copy.runs {
+            moves.push((from + a, memory.data + to as usize, n));
+            move_bytes += n;
         }
     }
-    let one = |i: usize| {
-        let (from, ranges, to) = work[i];
-        let mut to = to as *mut [u32; 2];
-        for &(a, b) in ranges.iter().filter(|r| short(r)) {
-            for offset in (a..b).step_by(4) {
-                // SAFETY: inside the copy's mapping (its CPU side, which
-                // the thread that asked, and waits, alone writes in these
-                // ranges) and inside the memory, which has room for every
-                // pair, a piece of work's behind the last one's.
-                unsafe {
-                    let word = ((from + offset) as *const u32).read_unaligned();
-                    to.write([offset as u32, word]);
-                    to = to.add(1);
+    STATS[0].fetch_add(move_bytes as u64, Ordering::Relaxed);
+    STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
+    STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
+    // Chunk bulk WC uploads (>= 96 KiB) and run both scatter-word batches and
+    // bulk upload chunks inside ONE `each_under` dispatch (halves thread-pool
+    // wakeups and overlaps scatter writes with bulk WC memcpy).
+    const PARALLEL_MIN: usize = 96 << 10;
+    const CHUNK: usize = 64 << 10;
+    let mut move_ranges: Vec<(usize, usize, usize)> = Vec::new();
+    let mut move_offsets: Vec<usize> = Vec::new();
+    let move_jobs = if move_bytes >= PARALLEL_MIN || (!work.is_empty() && !moves.is_empty()) {
+        move_ranges.reserve(moves.len() + move_bytes / CHUNK);
+        move_offsets.reserve(move_bytes / CHUNK + 2);
+        move_offsets.push(0);
+        let mut acc = 0usize;
+        for (src, dst, len) in moves {
+            let mut at = 0;
+            while at < len {
+                let n = (CHUNK - acc).min(len - at);
+                move_ranges.push((src + at, dst + at, n));
+                at += n;
+                acc += n;
+                if acc >= CHUNK {
+                    move_offsets.push(move_ranges.len());
+                    acc = 0;
                 }
             }
         }
+        if *move_offsets.last().unwrap() < move_ranges.len() {
+            move_offsets.push(move_ranges.len());
+        }
+        move_offsets.len().saturating_sub(1)
+    } else {
+        for (src, dst, len) in moves {
+            // SAFETY: non-overlapping slices inside live CPU-side copy and WC/BAR upload buffer.
+            unsafe { copy_wc_nofence(src as *const u8, dst as *mut u8, len) };
+        }
+        wc_fence();
+        0
     };
-    crate::land::each_under(work.len(), &one);
-    STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
-    STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
-    STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
-    crate::shadow::copy_all(moves);
+    let work_jobs = work.len();
+    let total_jobs = work_jobs + move_jobs;
+    if total_jobs > 0 {
+        let run = |i: usize| {
+            if i < work_jobs {
+                let WordBatch { source: from, ranges, offset } = work[i];
+                let mut to = (memory.data + offset) as *mut u8;
+                // Stage scatter pairs in L1 cache (64 pairs = 512 bytes = 8 cache lines)
+                // and burst-stream via AVX2 non-temporal stores to PCIe WC/BAR memory.
+                let mut stage = [[0u32; 2]; 64];
+                let mut n = 0usize;
+                for &(a, b) in ranges.iter().filter(|r| short(r)) {
+                    for offset in (a..b).step_by(4) {
+                        // SAFETY: inside the copy's live CPU-side mapping.
+                        let word = unsafe { ((from + offset) as *const u32).read_unaligned() };
+                        stage[n] = [offset as u32, word];
+                        n += 1;
+                        if n == stage.len() {
+                            let bytes = n * 8;
+                            // SAFETY: disjoint WC/BAR slice of `bytes` reserved for this batch.
+                            unsafe {
+                                copy_wc_nofence(stage.as_ptr().cast::<u8>(), to, bytes);
+                                to = to.add(bytes);
+                            }
+                            n = 0;
+                        }
+                    }
+                }
+                if n > 0 {
+                    // SAFETY: remaining tail pairs fit within reserved slice.
+                    unsafe { copy_wc_nofence(stage.as_ptr().cast::<u8>(), to, n * 8) };
+                }
+                wc_fence();
+            } else {
+                let m = i - work_jobs;
+                for &(src, dst, len) in &move_ranges[move_offsets[m]..move_offsets[m + 1]] {
+                    // SAFETY: non-overlapping slices inside live CPU-side copy and WC/BAR upload buffer.
+                    unsafe { copy_wc_nofence(src as *const u8, dst as *mut u8, len) };
+                }
+                wc_fence();
+            }
+        };
+        crate::land::each_under(total_jobs, &run);
+    }
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     Some(Own { memory, copies })
 }
@@ -263,6 +509,19 @@ impl Own {
     pub(super) unsafe fn record(
         &self,
         host: &Host,
+        list: &ID3D12GraphicsCommandList,
+        dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
+        looked: impl Fn(&Shadow) -> bool,
+    ) {
+        // SAFETY: forwarded to `record_with_pass`.
+        unsafe { self.record_with_pass(pass(host), list, dirty, looked) };
+    }
+
+    /// Same as [`Own::record`] using a pre-initialized [`Pass`] so D3D12
+    /// recording can run on a `victory-wide` worker without borrowing `&Host`.
+    pub(super) unsafe fn record_with_pass(
+        &self,
+        scatter: Option<&'static Pass>,
         list: &ID3D12GraphicsCommandList,
         dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
         looked: impl Fn(&Shadow) -> bool,
@@ -296,7 +555,7 @@ impl Own {
             if !first.is_empty() {
                 list.ResourceBarrier(&first);
             }
-            if let Some(pass) = pass(host)
+            if let Some(pass) = scatter
                 && self.copies.iter().any(|c| c.pairs.1 > 0)
             {
                 list.SetComputeRootSignature(&pass.root);

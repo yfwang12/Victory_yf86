@@ -19,25 +19,72 @@ std::arch::global_asm!(
     ".globl victory_safe_copy_after",
     ".globl victory_safe_copy_failed",
     // rcx destination, rdx source, r8 bytes; eax: whether all were copied.
-    // A leaf that leaves the stack alone (the two registers it must give
-    // back are kept in volatile ones), so a stack walk through it works.
+    // A leaf that leaves the stack alone and uses only volatile registers
+    // (rax, rcx, rdx, r8, ymm0..ymm3), so a stack walk through it works.
+    // 128-byte unrolled AVX2 copy (32B / 8B / 1B tails) with every memory
+    // access inside `[victory_safe_copy_at, victory_safe_copy_after)` so VEH
+    // redirects any unmapped/protected fault to `victory_safe_copy_failed`.
     "victory_safe_copy:",
-    "mov r10, rsi",
-    "mov r11, rdi",
-    "mov rdi, rcx",
-    "mov rsi, rdx",
-    "mov rcx, r8",
+    "test r8, r8",
+    "jz 19f",
     "victory_safe_copy_at:",
-    "rep movsb",
+    "cmp r8, 128",
+    "jb 12f",
+    "11:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 64]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 96]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "vmovdqu ymmword ptr [rcx + 32], ymm1",
+    "vmovdqu ymmword ptr [rcx + 64], ymm2",
+    "vmovdqu ymmword ptr [rcx + 96], ymm3",
+    "add rdx, 128",
+    "add rcx, 128",
+    "sub r8, 128",
+    "cmp r8, 128",
+    "jae 11b",
+    "12:",
+    "cmp r8, 32",
+    "jb 14f",
+    "13:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "add rdx, 32",
+    "add rcx, 32",
+    "sub r8, 32",
+    "cmp r8, 32",
+    "jae 13b",
+    "14:",
+    "cmp r8, 8",
+    "jb 16f",
+    "15:",
+    "mov rax, qword ptr [rdx]",
+    "mov qword ptr [rcx], rax",
+    "add rdx, 8",
+    "add rcx, 8",
+    "sub r8, 8",
+    "cmp r8, 8",
+    "jae 15b",
+    "16:",
+    "test r8, r8",
+    "jz 18f",
+    "17:",
+    "mov al, byte ptr [rdx]",
+    "mov byte ptr [rcx], al",
+    "inc rdx",
+    "inc rcx",
+    "dec r8",
+    "jnz 17b",
+    "18:",
     "victory_safe_copy_after:",
+    "vzeroupper",
+    "19:",
     "mov eax, 1",
-    "mov rsi, r10",
-    "mov rdi, r11",
     "ret",
     "victory_safe_copy_failed:",
+    "vzeroupper",
     "xor eax, eax",
-    "mov rsi, r10",
-    "mov rdi, r11",
     "ret",
     ".globl victory_safe_put",
     ".globl victory_safe_put_at",
@@ -820,5 +867,45 @@ mod tests {
                 });
             }
         });
+    }
+
+    /// AVX2 safe copy handles all tail sizes, arbitrary alignments, and faults
+    /// straddling a page boundary mid-128B/32B vector load or store.
+    #[test]
+    fn avx2_copy_sizes_alignments_and_straddling_faults() {
+        assert!(on());
+        let src: Vec<u8> = (0..10_000).map(|i| ((i * 73 + 11) & 0xff) as u8).collect();
+        let mut dst = vec![0x5Au8; 10_064];
+        for &len in &[0usize, 1, 2, 7, 8, 9, 15, 31, 32, 33, 63, 64, 127, 128, 129, 255, 256, 257, 4096, 8192] {
+            for src_off in [0usize, 1, 7, 19, 31] {
+                for dst_off in [0usize, 1, 5, 16, 31] {
+                    dst.fill(0x5A);
+                    // SAFETY: valid disjoint slices with sentinel bytes around `dst`.
+                    assert!(unsafe { copy(dst.as_mut_ptr().add(dst_off), src.as_ptr().add(src_off), len) });
+                    assert_eq!(&dst[dst_off..dst_off + len], &src[src_off..src_off + len]);
+                    if dst_off > 0 {
+                        assert_eq!(dst[dst_off - 1], 0x5A);
+                    }
+                    assert_eq!(dst[dst_off + len], 0x5A);
+                }
+            }
+        }
+        // Fault straddling a page boundary inside 128B, 32B, 8B, and 1B paths.
+        let p = Pages::new(2 << 12);
+        p.fill();
+        let mut out = vec![0u8; 256];
+        let mut old = 0;
+        // SAFETY: second page of `p` made inaccessible.
+        unsafe {
+            VirtualProtect(p.0.add(4096).cast(), 4096, PAGE_NOACCESS, &mut old);
+            for (back, len) in [(64usize, 128usize), (16, 32), (4, 8), (1, 2), (100, 200)] {
+                assert!(!copy(out.as_mut_ptr(), p.0.add(4096 - back), len));
+            }
+            // Exact end of readable page must succeed.
+            for len in [1usize, 8, 32, 128, 256] {
+                assert!(copy(out.as_mut_ptr(), p.0.add(4096 - len), len));
+            }
+            VirtualProtect(p.0.add(4096).cast(), 4096, PAGE_READWRITE, &mut old);
+        }
     }
 }

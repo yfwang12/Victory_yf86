@@ -726,18 +726,20 @@ const JOINED: usize = 10;
 const UNFOLDING: usize = 11;
 
 /// How many submissions may be in the line when a submit call returns
-/// (`VICTORY_SUBMIT_DEPTH`; 64: about two frames of the title's).
+/// (`VICTORY_SUBMIT_DEPTH`; 128: about three frames of the title's, matching
+/// [`frames_most`]).
 fn runs_most() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
-    *MOST.get_or_init(|| number("VICTORY_SUBMIT_DEPTH").unwrap_or(64).max(1))
+    *MOST.get_or_init(|| number("VICTORY_SUBMIT_DEPTH").unwrap_or(128).max(1))
 }
 
 /// How many presents may be in the line when a present call returns
-/// (`VICTORY_SUBMIT_FRAMES`; 1: the frame before is sent, this one may not be;
-/// 0: both are).
+/// (`VICTORY_SUBMIT_FRAMES`; 2: smooths out odd/even frame stalls so the title
+/// can record and translate the next frame while the previous two are being
+/// prepared/presented; 1: previous conservative default; 0: synchronous).
 fn frames_most() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
-    *MOST.get_or_init(|| number("VICTORY_SUBMIT_FRAMES").unwrap_or(1))
+    *MOST.get_or_init(|| number("VICTORY_SUBMIT_FRAMES").unwrap_or(2))
 }
 
 fn number(name: &str) -> Option<usize> {
