@@ -2,6 +2,9 @@
 
 English · [简体中文](README.zh-CN.md)
 
+> [!IMPORTANT]
+> **New Foxhound-Based Successor Repo (`foxhound-fps-boost`)**: Check out [**yfwang12/foxhound-fps-boost**](https://github.com/yfwang12/foxhound-fps-boost) ([**Live Interactive Showcase & Charts**](https://yfwang12.github.io/foxhound-fps-boost/)) — built on Foxhound `v0.8.3.3` with **100% untouched shader & lighting fidelity (0 byte diffs)** while porting our CPU, memory, D3D12 barrier, FFT DSP, and 4K DLSS/FG fixes. At **4K DLSS Quality + FG 2×** (9950X + RTX 5090), native FPS jumped from **`25.0 → 34.0` median** (`50.0 → 68.0 FPS` displayed, **`102 FPS` peak**), **`>50 ms` stutters dropped by `90.8%`**, buffer copies fell by **`83.7%`**, and it completed a continuous 16-minute run with **0 crashes**.
+
 Victory_yf86 is a Windows fork of VIctory focused on real-frame performance, frame pacing, indoor rendering fidelity, and audio accuracy on high-end PCs (tested on Ryzen 9 9950X + GeForce RTX 5090). Through **Wave-22 (Indoor-V3)**, it adds real `chad.dll` partitioned FFT convolution audio DSP, indoor lighting/depth/reflection fixes, zero-copy `R9G9B9E5` castable aliasing, 128-byte AVX2 fault-safe copies, enhanced-barrier classification, and 22 waves of CPU submission, write-watch, and descriptor-heap optimization targeting stable **60 FPS (Frame Generation OFF)** at **2K native (`2560 × 1440`) + DLSS**. The D3D12 compatibility layer, DLSS, frame generation, F1 menu and DualSense support come from [VIctory_sm86 and its upstream projects](https://github.com/whiteh4cker-tr/VIctory_sm86/tree/bb467471340b29952df0e0e424809327c987d5aa).
 
 ## Wave-22 (Indoor-V3) 2K + DLSS Progress · December 2, 2026

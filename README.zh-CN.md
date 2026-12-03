@@ -2,6 +2,9 @@
 
 [English](README.md) · 简体中文
 
+> [!IMPORTANT]
+> **全新基于 Foxhound 的继任项目上线（`foxhound-fps-boost`）**：欢迎前往 [**yfwang12/foxhound-fps-boost**](https://github.com/yfwang12/foxhound-fps-boost)（[**在线交互图表展示页**](https://yfwang12.github.io/foxhound-fps-boost/)）！新仓库基于上游 Foxhound `v0.8.3.3`，在 **100% 保留 Foxhound 原版着色器与光影画质（0 字节差异）** 的前提下，完整移植了本分支的 CPU 提交、内存写监控、D3D12 屏障/别名与真实 FFT 卷积音频优化，并修复 4K DLSS 底部乱码、FG 2× 计数与并发保护闪退。**4K DLSS Quality + FG 2×** 实测中位原生帧率从 **`25.0 → 34.0 FPS`**（FG 输出 **`50.0 → 68.0 FPS`**、峰值 **`102 FPS`**），`>50 ms` 卡顿暴降 **`90.8%`**、拷贝带宽降 **`83.7%`**，16 分钟连续游玩 **0 崩溃**。
+
 **面向 Ryzen 9 9950X 与 GeForce RTX 5090 的 VIctory 实测优化分支。** 截至 **Wave-22（Indoor-V3）**，本分支在原 4K 帧时间与管线预热优化基础上，新增了真实 `chad.dll` 分区 FFT 卷积音频 DSP、室内光照/深度/反射修正、零拷贝可转换 `R9G9B9E5` 格式别名、128 字节展开 AVX2 容错拷贝、Enhanced Barrier 分类过滤，以及围绕 **2K 原生（`2560 × 1440`）+ DLSS（不开帧生成）冲击全流程稳定 60 FPS** 的 22 轮 CPU 提交、写监控与描述符堆深度优化。基于 [whiteh4cker-tr/VIctory_sm86](https://github.com/whiteh4cker-tr/VIctory_sm86/tree/bb467471340b29952df0e0e424809327c987d5aa)。上游提供 D3D12 兼容层、DLSS、帧生成、F1 菜单与 DualSense 支持。
 
 ## 最新进展 · 2026-12-02 Wave-22（Indoor-V3）2K + DLSS 实测与 60 FPS 冲刺
